@@ -200,6 +200,7 @@ final class RemoteSessionController: ObservableObject {
         // Retries past the first-launch iPadOS Local Network Privacy permission dialog.
         configuration.connectAttempts = 3
         configuration.connectRetryDelay = 1.0
+        let sessionConfiguration = configuration
 
         let session = RDPLiveSession(threadName: "PadRDP.LiveSession")
         let cancellation = session.cancellation
@@ -249,7 +250,7 @@ final class RemoteSessionController: ObservableObject {
             )
         ) { run in
             RDPSessionClient().run(
-                configuration: configuration,
+                configuration: sessionConfiguration,
                 onGraphicsFrame: run.onGraphicsFrame,
                 onInputReady: { session in
                     recipient.deliver { controller in
