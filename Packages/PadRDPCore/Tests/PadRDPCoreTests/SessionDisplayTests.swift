@@ -4,19 +4,81 @@ import Testing
 
 @Suite("Session display recovery and toolbar movement")
 struct SessionDisplayTests {
+    @Test("Temporary system focus changes never clear, rebuild or request a keyframe")
+    func transientFocusChanges() {
+        var state = SessionDisplayState<Int>()
+        #expect(state.setActivity(.active) == .none)
+        state.receive(0)
+        for frame in 1...10 {
+            // UIKit and SwiftUI can report the same interruption in either order.
+            #expect(state.setActivity(.inactive) == .none)
+            #expect(state.setActivity(.inactive) == .none)
+            #expect(!state.isActive)
+            #expect(state.canPresent)
+            #expect(state.visibleFrame == frame - 1)
+            state.receive(frame)
+            #expect(state.visibleFrame == frame)
+            #expect(state.setActivity(.active) == .none)
+            #expect(state.setActivity(.active) == .none)
+            #expect(state.isActive)
+            #expect(state.takeRefreshRequest() == false)
+        }
+        #expect(state.takeRefreshRequest(manual: true) == true)
+    }
+
+    @Test("Background after focus loss clears once and restores once on activation")
+    func backgroundAfterInterruption() {
+        var state = SessionDisplayState<Int>()
+        state.setActivity(.active)
+        state.receive(1)
+        #expect(state.setActivity(.inactive) == .none)
+        #expect(state.setActivity(.background) == .clear)
+        #expect(state.setActivity(.background) == .none)
+        state.receive(2)
+        #expect(state.setActivity(.inactive) == .none)
+        #expect(!state.isActive)
+        #expect(!state.canPresent)
+        #expect(state.visibleFrame == nil)
+        #expect(state.setActivity(.active) == .restore)
+        #expect(state.visibleFrame == 2)
+        #expect(state.setActivity(.active) == .none)
+        #expect(state.takeRefreshRequest() == true)
+        #expect(state.takeRefreshRequest() == false)
+    }
+
+    @Test("Only a pending background refresh can survive a temporary focus interruption")
+    func delayedDisplayControl() {
+        var state = SessionDisplayState<Int>()
+        state.setActivity(.active)
+        state.receive(1)
+        for cycle in 1...2 {
+            #expect(state.setActivity(.background) == .clear)
+            #expect(state.setActivity(.active) == .restore)
+            // Display Control becomes ready while the foreground scene is inactive.
+            #expect(state.setActivity(.inactive) == .none)
+            #expect(state.takeRefreshRequest() == false)
+            if cycle == 2 { state.receive(2) }
+            #expect(state.setActivity(.active) == .none)
+            #expect(state.takeRefreshRequest() == (cycle == 1))
+            #expect(state.takeRefreshRequest() == false)
+        }
+    }
+
     @Test("An idle desktop is replayable after suspension, even with no new decoded frames")
     func foregroundReplay() {
         var state = SessionDisplayState<Int>()
         #expect(state.visibleFrame == nil)
-        #expect(state.setActive(true) == true)
+        #expect(state.setActivity(.active) == .none)
+        #expect(state.isActive)
         #expect(state.takeRefreshRequest() == false)
         state.receive(1)
-        #expect(state.setActive(false) == true)
+        #expect(state.setActivity(.background) == .clear)
+        #expect(!state.isActive)
         #expect(state.visibleFrame == nil)
         #expect(state.takeRefreshRequest(manual: true) == false)
-        #expect(state.setActive(true) == true)
+        #expect(state.setActivity(.active) == .restore)
         #expect(state.visibleFrame == 1)
-        #expect(state.setActive(true) == false)
+        #expect(state.setActivity(.active) == .none)
         #expect(state.takeRefreshRequest() == true)
         #expect(state.takeRefreshRequest() == false)
         #expect(state.takeRefreshRequest(manual: true) == true)
@@ -28,12 +90,12 @@ struct SessionDisplayTests {
         state.receive(1)
         state.receive(2)
         #expect(state.visibleFrame == nil)
-        state.setActive(true)
+        #expect(state.setActivity(.active) == .restore)
         #expect(state.visibleFrame == 2)
         state.receive(3)
         #expect(state.takeRefreshRequest() == false)
-        state.setActive(false)
-        state.setActive(true)
+        state.setActivity(.background)
+        state.setActivity(.active)
         state.clear()
         #expect(state.visibleFrame == nil)
         #expect(state.takeRefreshRequest() == false)

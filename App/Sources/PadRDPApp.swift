@@ -1,4 +1,5 @@
 import Combine
+import PadRDPCore
 import SwiftUI
 import UIKit
 
@@ -23,13 +24,21 @@ private struct SessionLifecycle: ViewModifier {
     func body(content: Content) -> some View {
         content
             .onChange(of: scenePhase, initial: true) { _, phase in
-                controller.setSessionActive(phase == .active)
+                switch phase {
+                case .active: controller.setSessionActivity(.active)
+                case .background: controller.setSessionActivity(.background)
+                case .inactive: controller.setSessionActivity(.inactive)
+                @unknown default: controller.setSessionActivity(.inactive)
+                }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
-                controller.setSessionActive(false)
+                controller.setSessionActivity(.inactive)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+                controller.setSessionActivity(.background)
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-                controller.setSessionActive(true)
+                controller.setSessionActivity(.active)
             }
     }
 }

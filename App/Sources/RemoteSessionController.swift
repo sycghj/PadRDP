@@ -230,7 +230,7 @@ final class RemoteSessionController: ObservableObject {
                         self.syncInputGate()
                         self.restoreHardwareFocus()
                     }
-                    guard self.displayState.isActive else { return }
+                    guard self.displayState.canPresent else { return }
                     self.videoView?.present(presentation)
                     self.recordFrameMetrics(presentation.frame, at: decodedAt)
                 },
@@ -376,18 +376,25 @@ final class RemoteSessionController: ObservableObject {
 
     // MARK: - Scene & Focus Gate Management
 
-    func setSessionActive(_ active: Bool) {
-        guard displayState.setActive(active) else { return }
-        guard active else {
+    func setSessionActivity(_ activity: SessionActivity) {
+        let wasActive = displayState.isActive
+        let action = displayState.setActivity(activity)
+        // A background notification often follows an earlier loss of input focus.
+        if action == .clear { videoView?.clear() }
+        guard wasActive != displayState.isActive else { return }
+        guard displayState.isActive else {
             resizeDebounceTask?.cancel()
             releaseAllInputs(reason: .focusLost)
             syncInputGate()
-            videoView?.clear()
             return
         }
         syncInputGate()
         guard phase == .connected else { return }
-        refreshDesktop(manual: false)
+        if action == .restore {
+            refreshDesktop(manual: false)
+        } else {
+            requestFreshFrameIfNeeded()
+        }
         scheduleAutoResizeIfNeeded()
         restoreHardwareFocus()
     }

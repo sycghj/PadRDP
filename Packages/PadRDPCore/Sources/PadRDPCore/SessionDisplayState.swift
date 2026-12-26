@@ -1,27 +1,47 @@
 import Foundation
 
+public enum SessionActivity: Sendable {
+    case active, inactive, background
+}
+
 /// The session, not the lifetime of a particular UIView, owns the latest decoded picture.
 public struct SessionDisplayState<Frame: Sendable>: Sendable {
+    public enum SurfaceAction: Sendable { case none, clear, restore }
+
     public private(set) var isActive = false
+    public private(set) var canPresent = false
     private var latest: Frame?
     private var needsKeyframe = false
 
     public init() {}
 
-    public var visibleFrame: Frame? { isActive ? latest : nil }
+    public var visibleFrame: Frame? { canPresent ? latest : nil }
 
     public mutating func receive(_ frame: Frame) {
         latest = frame
-        if isActive { needsKeyframe = false }
+        if canPresent { needsKeyframe = false }
     }
 
-    /// Scene and application notifications can describe the same transition.
+    /// Inactive can mean a foreground system overlay, or the way back from background.
+    /// Change input focus immediately but leave the surface in its previous state.
     @discardableResult
-    public mutating func setActive(_ active: Bool) -> Bool {
-        guard active != isActive else { return false }
-        isActive = active
-        needsKeyframe = active && latest != nil
-        return true
+    public mutating func setActivity(_ activity: SessionActivity) -> SurfaceAction {
+        isActive = activity == .active
+        switch activity {
+        case .inactive:
+            return .none
+        case .background:
+            guard canPresent else { return .none }
+            canPresent = false
+            needsKeyframe = false
+            return .clear
+        case .active:
+            guard !canPresent else { return .none }
+            canPresent = true
+            guard latest != nil else { return .none }
+            needsKeyframe = true
+            return .restore
+        }
     }
 
     /// Consume once, even if Display Control becomes ready after the app resumes.
