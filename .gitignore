@@ -1,0 +1,14 @@
+# Xcode & SwiftPM build artifacts
+.build/
+build/
+DerivedData/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+PadRDP.xcodeproj
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# macOS / Windows metadata
+.DS_Store
+Thumbs.db

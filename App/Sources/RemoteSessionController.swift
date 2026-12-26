@@ -1,0 +1,634 @@
+import Combine
+import CoreGraphics
+import Foundation
+import PadRDPCore
+import RDPKit
+import SwiftUI
+import UIKit
+
+struct CertificatePromptState: Identifiable, Equatable {
+    let id = UUID()
+    let host: String
+    let port: UInt16
+    let sha256: String
+    let refusal: RDPServerCertificateRefusal
+    let warnings: [String]
+}
+
+@MainActor
+final class RemoteSessionController: ObservableObject {
+    enum Phase: Equatable {
+        case disconnected
+        case connecting(String)
+        case connected
+        case failed(String)
+    }
+
+    @Published var profiles: [ConnectionProfile]
+    @Published var selectedProfileID: UUID?
+    @Published var draftProfile: ConnectionProfile
+    @Published var draftPassword: String = ""
+    @Published var rememberPassword = true
+
+    @Published var keyRemap: KeyRemapConfiguration
+    @Published var phase: Phase = .disconnected
+    @Published var certificatePrompt: CertificatePromptState?
+    @Published var isShowingRemapSheet = false
+    @Published var isShowingPasteSheet = false
+    @Published var isSoftwareKeyboardActive = false
+    @Published var isToolbarExpanded = false
+    @Published var metricsBadgeText = "待连接"
+    @Published var latestRemoteClipboardText: String?
+
+    weak var videoView: RemoteDesktopVideoUIView?
+    weak var inputView: RemoteSessionInputUIView?
+
+    private let profileStore = ConnectionProfileStore()
+    private let passwordStore = KeychainPasswordStore()
+    private let remapStore = KeyRemapConfigurationStore()
+    private let certificateStore = TrustedServerCertificateStore()
+
+    private var activeSession: RDPLiveSession?
+    private var inputSession: RDPInputSession?
+    private var displayControlSession: RDPDisplayControlSession?
+    private var clipboardSession: RDPClipboardSession?
+    private var remoteAudioPlayer = RDPAudioPlayer()
+
+    private var arbiter: KeyboardEventArbiter
+    private var scrollAccumulator = RDPScrollWheelAccumulator()
+    private var repeatTask: Task<Void, Never>?
+    private var resizeDebounceTask: Task<Void, Never>?
+
+    private var viewerPointSize = CGSize(width: 1194, height: 834)
+    private var viewerBackingScale: CGFloat = 2.0
+    private var lastSentDisplayRequest: RDPDisplayRequest?
+
+    private var decodedFramesInWindow = 0
+    private var metricsWindowStart = Date()
+    private var currentCodecLabel = "RDPGFX"
+    private var currentDesktopLabel = ""
+
+    init() {
+        let savedProfiles = profileStore.loadProfiles()
+        let savedSelectedID = profileStore.loadSelectedProfileID()
+        let initialProfile = savedProfiles.first { $0.id == savedSelectedID } ?? savedProfiles[0]
+        let savedRemap = remapStore.load()
+
+        profiles = savedProfiles
+        selectedProfileID = initialProfile.id
+        draftProfile = initialProfile
+        keyRemap = savedRemap
+        arbiter = KeyboardEventArbiter(configuration: savedRemap)
+        draftPassword = passwordStore.password(for: initialProfile.id) ?? ""
+    }
+
+    var isSessionPresented: Bool {
+        switch phase {
+        case .connecting, .connected:
+            true
+        case .disconnected, .failed:
+            false
+        }
+    }
+
+    // MARK: - Profile & Remap Management
+
+    func selectProfile(_ profile: ConnectionProfile) {
+        selectedProfileID = profile.id
+        draftProfile = profile
+        draftPassword = passwordStore.password(for: profile.id) ?? ""
+        profileStore.saveSelectedProfileID(profile.id)
+    }
+
+    func createNewProfile() {
+        let next = ConnectionProfile(
+            name: "新 Windows 主机",
+            host: "",
+            port: 3389,
+            username: ""
+        )
+        profiles.append(next)
+        profileStore.saveProfiles(profiles)
+        selectProfile(next)
+    }
+
+    func deleteProfile(_ profile: ConnectionProfile) {
+        passwordStore.deletePassword(for: profile.id)
+        profiles.removeAll { $0.id == profile.id }
+        if profiles.isEmpty {
+            profiles = ConnectionProfile.starterProfiles
+        }
+        profileStore.saveProfiles(profiles)
+        selectProfile(profiles[0])
+    }
+
+    func saveCurrentDraftProfile() {
+        if let index = profiles.firstIndex(where: { $0.id == draftProfile.id }) {
+            profiles[index] = draftProfile
+        } else {
+            profiles.append(draftProfile)
+        }
+        profileStore.saveProfiles(profiles)
+        profileStore.saveSelectedProfileID(draftProfile.id)
+
+        if rememberPassword {
+            passwordStore.setPassword(draftPassword, for: draftProfile.id)
+        } else {
+            passwordStore.deletePassword(for: draftProfile.id)
+        }
+    }
+
+    func updateKeyRemap(_ updated: KeyRemapConfiguration) {
+        keyRemap = updated
+        remapStore.save(updated)
+        let output = arbiter.updateConfiguration(updated)
+        dispatchArbiterOutput(output)
+    }
+
+    // MARK: - Session Connection Lifecycle
+
+    func connect() {
+        saveCurrentDraftProfile()
+        disconnect(resetError: true)
+
+        let target: RDPConnectionTarget
+        do {
+            target = try RDPConnectionTarget(host: draftProfile.host, port: draftProfile.port)
+        } catch {
+            phase = .failed(String(describing: error))
+            return
+        }
+
+        let credentials: RDPCredentials?
+        do {
+            credentials = try RDPCredentials.validated(
+                username: draftProfile.username,
+                domain: draftProfile.domain,
+                password: draftPassword
+            )
+        } catch {
+            phase = .failed(String(describing: error))
+            return
+        }
+
+        let initialDisplay = draftProfile.resolutionPreset.makeDisplayRequest(
+            viewerPointSize: viewerPointSize,
+            backingScaleFactor: viewerBackingScale
+        )
+        let desktopSize = RDPDesktopSize(initialDisplay)
+        lastSentDisplayRequest = initialDisplay
+
+        var configuration = RDPConnectionConfiguration(
+            target: target,
+            credentials: credentials,
+            timeoutSeconds: 15,
+            hideCertificateWarnings: false,
+            graphicsFrameCaptureLimit: nil,
+            desktopSize: desktopSize,
+            scaleFactors: initialDisplay.scaleFactors,
+            recoversVideoWithLayoutResend: true,
+            clipboardEnabled: draftProfile.clipboardChannelEnabled,
+            clipboardFetchesRemoteCopies: false,
+            audioPlaybackEnabled: draftProfile.audioPlaybackEnabled,
+            graphicsCapabilityProfile: draftProfile.graphicsProfile,
+            keyboardLayout: .unitedStates,
+            keyboardType: .ibmEnhanced,
+            legacyRSAKeyExchange: .fallback,
+            legacyCredSSP: false,
+            clientName: "PADRDP"
+        )
+        // Retries past the first-launch iPadOS Local Network Privacy permission dialog.
+        configuration.connectAttempts = 3
+        configuration.connectRetryDelay = 1.0
+
+        let session = RDPLiveSession(threadName: "PadRDP.LiveSession")
+        let cancellation = session.cancellation
+        let recipient = session.recipient(self)
+        let certificateStore = certificateStore
+        let audioEnabled = draftProfile.audioPlaybackEnabled
+
+        activeSession = session
+        certificatePrompt = nil
+        decodedFramesInWindow = 0
+        metricsWindowStart = Date()
+        currentDesktopLabel = "\(desktopSize.width)×\(desktopSize.height)"
+        metricsBadgeText = "连接中 \(target.host):\(target.port)…"
+        phase = .connecting("正在连接 \(target.host):\(target.port)…")
+
+        session.start(
+            events: RDPLiveSession.Events(
+                onFrameDecoded: { [weak self] presentation, _, decodedAt, _ in
+                    guard let self else {
+                        return
+                    }
+                    if self.phase != .connected {
+                        self.phase = .connected
+                        self.syncInputGate()
+                        self.inputView?.requestHardwareFocus()
+                    }
+                    self.videoView?.present(presentation)
+                    self.recordFrameMetrics(presentation.frame, at: decodedAt)
+                },
+                onFrameDecodeFailed: { [weak self] _, errorDescription in
+                    guard let self else {
+                        return
+                    }
+                    self.metricsBadgeText = "等待关键帧 (\(errorDescription))"
+                },
+                onServerLayout: { [weak self] layout in
+                    guard let self, let rect = layout.graphicsOutputRect else {
+                        return
+                    }
+                    self.currentDesktopLabel = "\(rect.width)×\(rect.height)"
+                },
+                onEnd: { report in
+                    recipient.deliver { controller in
+                        controller.handleSessionEnded(report: report)
+                    }
+                }
+            )
+        ) { run in
+            RDPSessionClient().run(
+                configuration: configuration,
+                onGraphicsFrame: run.onGraphicsFrame,
+                onInputReady: { session in
+                    recipient.deliver { controller in
+                        controller.inputSession = session
+                        controller.syncInputGate()
+                    }
+                },
+                onDisplayControlReady: { session in
+                    recipient.deliver { controller in
+                        controller.displayControlSession = session
+                        controller.scheduleAutoResizeIfNeeded()
+                    }
+                },
+                onClipboardReady: { session in
+                    recipient.deliver { controller in
+                        controller.clipboardSession = session
+                    }
+                },
+                onClipboardText: { text, _ in
+                    recipient.deliver { controller in
+                        controller.latestRemoteClipboardText = text
+                        UIPasteboard.general.string = text
+                    }
+                },
+                onAudioSample: { sample in
+                    recipient.deliver { controller in
+                        guard audioEnabled else {
+                            return
+                        }
+                        _ = try? controller.remoteAudioPlayer.enqueue(sample)
+                    }
+                },
+                onCertificate: { certificateInfo in
+                    // Intercept untrusted or changed certificates BEFORE any NTLM/CredSSP password leaves the device.
+                    if let refusal = certificateStore.refusal(
+                        of: certificateInfo,
+                        port: target.port,
+                        acceptsUntrusted: false
+                    ) {
+                        cancellation.cancel()
+                        recipient.deliver { controller in
+                            controller.presentCertificatePrompt(
+                                info: certificateInfo,
+                                port: target.port,
+                                refusal: refusal
+                            )
+                        }
+                    }
+                },
+                onWireReceive: run.onWireReceive,
+                liveReport: run.liveReport,
+                cancellation: run.cancellation
+            )
+        }
+    }
+
+    func trustPendingCertificateAndReconnect() {
+        guard let prompt = certificatePrompt else {
+            return
+        }
+        certificateStore.trust(host: prompt.host, port: prompt.port, sha256: prompt.sha256)
+        certificatePrompt = nil
+        connect()
+    }
+
+    func disconnect(resetError: Bool = true) {
+        releaseAllInputs(reason: .sessionEnded)
+        resizeDebounceTask?.cancel()
+        resizeDebounceTask = nil
+        activeSession?.cancel()
+        activeSession = nil
+        inputSession = nil
+        displayControlSession = nil
+        clipboardSession = nil
+        remoteAudioPlayer.reset()
+        videoView?.clear()
+        isSoftwareKeyboardActive = false
+        if resetError {
+            phase = .disconnected
+            metricsBadgeText = "未连接"
+        }
+    }
+
+    private func handleSessionEnded(report: RDPConnectionReport) {
+        releaseAllInputs(reason: .sessionEnded)
+        activeSession = nil
+        inputSession = nil
+        displayControlSession = nil
+        clipboardSession = nil
+        remoteAudioPlayer.reset()
+        videoView?.clear()
+
+        // If a certificate prompt triggered cancellation, keep the prompt visible cleanly.
+        if certificatePrompt != nil {
+            phase = .disconnected
+            return
+        }
+
+        if let failure = report.failure, failure != .cancelled {
+            let detail = report.error ?? String(describing: failure)
+            phase = .failed("连接断开 [\(report.stage)]：\(detail)")
+        } else {
+            phase = .disconnected
+        }
+    }
+
+    private func presentCertificatePrompt(
+        info: RDPServerCertificateInfo,
+        port: UInt16,
+        refusal: RDPServerCertificateRefusal
+    ) {
+        let fingerprint = info.sha256 ?? "未知指纹"
+        certificatePrompt = CertificatePromptState(
+            host: info.host.isEmpty ? draftProfile.host : info.host,
+            port: port,
+            sha256: fingerprint,
+            refusal: refusal,
+            warnings: info.warnings.map(\.message)
+        )
+        disconnect(resetError: false)
+        phase = .disconnected
+    }
+
+    // MARK: - Scene & Focus Gate Management
+
+    func handleScenePhaseChange(_ newPhase: ScenePhase) {
+        if newPhase != .active {
+            releaseAllInputs(reason: .focusLost)
+            _ = arbiter.setGate(open: false)
+        } else {
+            syncInputGate()
+            if phase == .connected && !isModalOverlayOpen {
+                inputView?.requestHardwareFocus()
+            }
+        }
+    }
+
+    var isModalOverlayOpen: Bool {
+        isShowingRemapSheet
+            || isShowingPasteSheet
+            || isSoftwareKeyboardActive
+            || certificatePrompt != nil
+    }
+
+    func syncInputGate() {
+        let shouldOpen = phase == .connected && inputSession != nil && !isModalOverlayOpen
+        let output = arbiter.setGate(open: shouldOpen)
+        dispatchArbiterOutput(output)
+    }
+
+    func releaseAllInputs(reason: InputReleaseReason) {
+        let output = arbiter.releaseAll(reason: reason)
+        scrollAccumulator = RDPScrollWheelAccumulator()
+        dispatchArbiterOutput(output)
+    }
+
+    // MARK: - Hardware Keyboard & Typematic Repeat
+
+    func handleHardwareKey(
+        usage: UInt16,
+        transition: KeyTransition,
+        source: HardwareKeyboardSource
+    ) {
+        syncInputGate()
+        let output = arbiter.receive(usage: usage, transition: transition, from: source)
+        dispatchArbiterOutput(output)
+    }
+
+    func handleKeyboardDisconnected(source: HardwareKeyboardSource) {
+        let output = arbiter.sourceDisconnected(source)
+        dispatchArbiterOutput(output)
+    }
+
+    func reconcilePhysicalKeyboardSnapshot(_ heldUsages: Set<UInt16>) {
+        arbiter.reconcilePhysicalSnapshot(heldUsages)
+    }
+
+    private func dispatchArbiterOutput(_ output: KeyboardArbiterOutput) {
+        if !output.events.isEmpty {
+            inputSession?.send(output.events)
+        }
+        if output.restartsRepeatTimer {
+            repeatTask?.cancel()
+            repeatTask = nil
+            if output.repeatUsage != nil, keyRemap.repeatPreset.isEnabled {
+                let initialDelay = keyRemap.repeatPreset.initialDelaySeconds
+                let interval = keyRemap.repeatPreset.repeatIntervalSeconds
+                repeatTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(initialDelay * 1_000_000_000))
+                    while !Task.isCancelled {
+                        guard let self else {
+                            return
+                        }
+                        let tickEvents = self.arbiter.repeatTick()
+                        guard !tickEvents.isEmpty else {
+                            return
+                        }
+                        self.inputSession?.send(tickEvents)
+                        try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Pointer, Scroll & Quick Macros
+
+    func handlePointerMove(to point: RDPRemotePoint) {
+        guard phase == .connected, !isModalOverlayOpen else {
+            return
+        }
+        guard arbiter.inputState.lastPointerPoint != point else {
+            return
+        }
+        let event = arbiter.inputState.pointerMove(to: point)
+        inputSession?.send(event)
+    }
+
+    func handlePointerButton(_ button: RDPPointerButton, isDown: Bool, at point: RDPRemotePoint?) {
+        guard phase == .connected else {
+            return
+        }
+        if let event = arbiter.inputState.pointerButton(button, isDown: isDown, at: point) {
+            inputSession?.send(event)
+        }
+    }
+
+    func handleScroll(deltaX: Double, deltaY: Double, isPrecise: Bool, at point: RDPRemotePoint) {
+        guard phase == .connected, !isModalOverlayOpen else {
+            return
+        }
+        var batch: [RDPSlowPathInputEvent] = []
+        if arbiter.inputState.lastPointerPoint != point {
+            batch.append(arbiter.inputState.pointerMove(to: point))
+        }
+        batch.append(contentsOf: scrollAccumulator.events(
+            deltaX: deltaX,
+            deltaY: deltaY,
+            isPrecise: isPrecise,
+            at: point
+        ))
+        if !batch.isEmpty {
+            inputSession?.send(batch)
+        }
+    }
+
+    func triggerMacro(_ macro: QuickMacroAction) {
+        releaseAllInputs(reason: .configurationChanged)
+        inputSession?.send(macro.slowPathEvents)
+        inputView?.requestHardwareFocus()
+    }
+
+    func sendQuickScancodeTap(_ scancode: RDPKeyboardScancode) {
+        inputSession?.send([
+            .keyboard(scancode: scancode, isReleased: false),
+            .keyboard(scancode: scancode, isReleased: true),
+        ])
+    }
+
+    /// Sends text directly to the active remote cursor via paced UTF-16 Unicode events without
+    /// modifying or clearing the remote Windows clipboard (ideal for FlowVoice / dictation paste!).
+    func sendUnicodeString(_ text: String) {
+        guard !text.isEmpty, let inputSession else {
+            return
+        }
+        let utf16Units = Array(text.utf16)
+        Task { @MainActor in
+            for unit in utf16Units {
+                if unit == 0x000A || unit == 0x000D {
+                    inputSession.send([
+                        .keyboard(scancode: WindowsScancode.enter, isReleased: false),
+                        .keyboard(scancode: WindowsScancode.enter, isReleased: true),
+                    ])
+                } else {
+                    inputSession.send([
+                        .unicode(codeUnit: unit, isReleased: false),
+                        .unicode(codeUnit: unit, isReleased: true),
+                    ])
+                }
+                // RDPKit note: Windows 11 apps can garble long non-ASCII bursts sent in a single tick.
+                if utf16Units.count > 4 {
+                    try? await Task.sleep(nanoseconds: 4_000_000)
+                }
+            }
+        }
+    }
+
+    func pushLocalClipboardToRemoteChannel() {
+        guard let text = UIPasteboard.general.string, !text.isEmpty else {
+            return
+        }
+        if let clipboardSession {
+            clipboardSession.publishLocalUnicodeText(text)
+        } else {
+            sendUnicodeString(text)
+        }
+    }
+
+    func pullRemoteClipboardOnce() {
+        clipboardSession?.startFetchingRemoteCopies()
+    }
+
+    func toggleSoftwareKeyboard() {
+        isSoftwareKeyboardActive.toggle()
+        syncInputGate()
+        inputView?.setSoftwareKeyboardVisible(isSoftwareKeyboardActive)
+    }
+
+    func notifySoftwareKeyboardDismissed() {
+        if isSoftwareKeyboardActive {
+            isSoftwareKeyboardActive = false
+            syncInputGate()
+            inputView?.requestHardwareFocus()
+        }
+    }
+
+    // MARK: - Dynamic Display Control & HUD Metrics
+
+    func updateViewerGeometry(pointSize: CGSize, backingScale: CGFloat) {
+        guard pointSize.width > 0, pointSize.height > 0 else {
+            return
+        }
+        viewerPointSize = pointSize
+        viewerBackingScale = backingScale
+        scheduleAutoResizeIfNeeded()
+    }
+
+    func requestFitScreenResizeNow() {
+        guard let displayControlSession else {
+            return
+        }
+        let request = RDPDisplayRequest(
+            pointSize: viewerPointSize,
+            backingScaleFactor: viewerBackingScale
+        )
+        if displayControlSession.send(request) {
+            lastSentDisplayRequest = request
+        }
+    }
+
+    private func scheduleAutoResizeIfNeeded() {
+        guard draftProfile.resolutionPreset.followsViewSize,
+              phase == .connected || displayControlSession != nil,
+              let displayControlSession
+        else {
+            return
+        }
+        let nextRequest = draftProfile.resolutionPreset.makeDisplayRequest(
+            viewerPointSize: viewerPointSize,
+            backingScaleFactor: viewerBackingScale
+        )
+        guard nextRequest != lastSentDisplayRequest else {
+            return
+        }
+
+        resizeDebounceTask?.cancel()
+        resizeDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled, let self else {
+                return
+            }
+            if displayControlSession.send(nextRequest) {
+                self.lastSentDisplayRequest = nextRequest
+            }
+        }
+    }
+
+    private func recordFrameMetrics(_ frame: RDPGraphicsFrameSnapshot, at timestamp: Date) {
+        decodedFramesInWindow += 1
+        currentCodecLabel = frame.codecName
+        currentDesktopLabel = "\(frame.width)×\(frame.height)"
+        let elapsed = timestamp.timeIntervalSince(metricsWindowStart)
+        if elapsed >= 1.0 {
+            let fps = Int((Double(decodedFramesInWindow) / elapsed).rounded())
+            metricsBadgeText = "\(currentDesktopLabel) · \(currentCodecLabel) · \(fps)fps"
+            decodedFramesInWindow = 0
+            metricsWindowStart = timestamp
+        } else if metricsBadgeText.hasPrefix("连接中") {
+            metricsBadgeText = "\(currentDesktopLabel) · \(currentCodecLabel)"
+        }
+    }
+}

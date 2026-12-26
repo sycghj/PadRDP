@@ -1,0 +1,87 @@
+# PadRDP — 开源可定制 iPad Pro 蓝牙键盘直通 RDP 客户端
+
+专为 **iPad Pro（外接蓝牙键盘 / 妙控键盘）+ 远端 Windows 11（小狼毫 Rime + 雾凇拼音）** 打造的纯 Swift 6.2 开源 RDP 客户端。
+
+- **底层协议栈**：[`steelbrain/RDPKit`](https://github.com/steelbrain/RDPKit) `0.11.0`（纯 Swift 6.2、`SwiftNIO`、`VideoToolbox` 硬解、`AVSampleBufferDisplayLayer` 零拷贝渲染）
+- **输入核心（`PadRDPCore`）**：
+  - 主视图**不实现** `UIKeyInput` / `UITextInput`，彻底绕开 iPadOS 本地输入法候选条、自动纠错与官方客户端的 `VK_PACKET` Unicode 绕过问题；
+  - 吸收 `mRemote` 验证过的单一事件源仲裁器（`KeyboardEventArbiter`：`UIResponder` `UIKeyboardHIDUsage` 为主 + `GCKeyboard` 物理快照对账 + 客户端长按连发 + 失焦/弹窗全量释放与隔离防卡键）；
+  - **左右 `Shift` 独立扫描码（`0x2A` / `0x36`）零缓冲直通**，100% 原生驱动远端 Windows 小狼毫 / 雾凇拼音；
+  - 内置可视化改键与悬浮快捷宏（`Option+Tab → Alt+Tab`、`Option+\` → Win+Tab`、`⌘ → Win/Ctrl`、`CapsLock → Esc/Ctrl`、不污染远端剪贴板的直接光标文字注入）。
+- **无物理 Mac 友好**：使用 `XcodeGen` (`project.yml`) 管理工程，推上 GitHub 即由 **GitHub Actions (`macos-26`)** 自动跑完单元测试并产出干净无特殊权限的 `PadRDP-unsigned.ipa`。
+
+---
+
+## 1. Windows 11 宿主机一次性前置准备（必做）
+
+如果远端 Windows 11 使用的是**微软在线账户（`MicrosoftAccount`）**且平时只用 PIN / Windows Hello 登录，系统本地默认没有缓存传统 NTLM 密码哈希（所有开源 RDP 协议栈均走标准 NTLM/CredSSP，不走微软私有的 `PKU2U`）。
+
+首次连接前，请在被控 Windows 电脑的本地终端执行一次：
+
+```cmd
+runas /u:MicrosoftAccount\your_account@outlook.com cmd.exe
+```
+
+按提示输入一次**微软账户完整密码**，弹出 `cmd` 窗口即代表本地密码哈希已缓存成功（之后可直接关掉该窗口）。
+
+同时请确认 iPad 系统设置：
+- `设置 → 通用 → 键盘 → 实体键盘` → 关闭 **「使用大写锁定键切换语言」**。
+
+---
+
+## 2. GitHub Actions 云端自动打包 `.ipa`
+
+在 Windows 上无需打开 Mac 虚拟机，直接在本目录初始化并推送到你的 GitHub 仓库（**公开仓库的 GitHub Actions 标准 macOS Runner 分钟数免费**）：
+
+```powershell
+cd F:\code\iPadPro\ipad-rdp
+git init -b main
+git add .
+git commit -m "feat: 初始化 PadRDP 纯 Swift iPadOS 远程桌面客户端与云端打包流水线"
+git remote add origin <你的 GitHub 仓库地址>
+git push -u origin main
+```
+
+推送后打开 GitHub 仓库的 **Actions → Build Unsigned iPadOS IPA**：
+1. 流水线会先自动运行 `PadRDPCore` 单元测试（校验 HID→PS/2 扫描码、小狼毫左右 Shift、失焦隔离防卡键、TOFU 证书拦截）；
+2. 编译并打包生成 **`PadRDP-unsigned-ipa`** Artifact，点击即可下载里面的 `PadRDP-unsigned.ipa`（若推送 `v0.1.0` 等标签还会自动发布到 GitHub Releases）。
+
+---
+
+## 3. 用 Windows Sideloadly 签名安装到 iPad Pro
+
+> **提示**：由于 iPad 上常驻 **Tailscale VPN**，不建议用依赖本地 VPN 的 SideStore 自动续签（iOS 同时只能激活一个 VPN 隧道）；推荐直接用 Windows 端 **Sideloadly (USB 连接)**。
+
+1. iPad Pro 用数据线连接 Windows 电脑，打开 **Sideloadly**；
+2. 拖入下载好的 `PadRDP-unsigned.ipa`，输入你的 Apple ID 邮箱点击 **Start**；
+3. 首次安装后在 iPad 上确认：
+   - `设置 → 通用 → VPN 与设备管理` → 信任开发者证书；
+   - `设置 → 隐私与安全性 → 开发者模式` → 开启。
+4. 打开 **PadRDP**，选择内置的局域网或 Tailscale 配置，输入密码连接：
+   - 首次连接会弹出**服务器 TLS 证书 SHA-256 指纹确认**（在发送密码前安全拦截），点「信任此证书并连接」即可进入桌面。
+
+---
+
+## 4. 目录结构与自定义二次开发指南
+
+想自己加任何新快捷键、宏按钮或手势，直接在 Windows 编辑器改对应 Swift 文件并 `git push` 即可：
+
+```text
+ipad-rdp/
+├── project.yml                                # XcodeGen 声明式工程配置（无需手改 .xcodeproj）
+├── .github/workflows/build-ipa.yml            # GitHub Actions 云端测试 + unsigned.ipa 打包流水线
+├── Packages/PadRDPCore/                       # 纯 Swift 核心包（支持跨平台 swift test 单元测试）
+│   ├── Sources/PadRDPCore/
+│   │   ├── HIDKeyboardScancodeTable.swift     # USB HID (0x07) -> PC Set 1 PS/2 扫描码全量映射表
+│   │   ├── KeyRemapConfiguration.swift        # 自定义改键规则与悬浮栏快捷宏（想加新宏直接改这里！）
+│   │   ├── KeyboardEventArbiter.swift         # 单一事件源键盘仲裁、失焦隔离与客户端长按连发状态机
+│   │   └── ConnectionProfile.swift            # 主机配置、分辨率预设、Keychain 凭证与 TOFU 证书存储
+│   └── Tests/PadRDPCoreTests/
+│       └── KeyboardArbiterTests.swift         # 键盘与证书核心单元测试
+└── App/Sources/                               # iPadOS 应用视图与会话控制层
+    ├── PadRDPApp.swift                        # App 入口与前后台 ScenePhase 失焦保护
+    ├── RemoteSessionController.swift          # RDPKit LiveSession 生命周期、动态分辨率、安全文字注入
+    ├── RemoteDesktopVideoUIView.swift         # AVSampleBufferDisplayLayer 零拷贝桌面画面渲染
+    ├── RemoteSessionInputUIView.swift         # 纯 UIResponder 蓝牙键盘捕获 + 鼠标/触控板/双指手势
+    └── ContentView.swift                      # 主机启动器、全屏桌面舞台、顶部可折叠悬浮工具胶囊
+```
