@@ -36,10 +36,10 @@ final class RemoteSessionController: ObservableObject {
     @Published var isShowingRemapSheet = false
     @Published var isShowingPasteSheet = false
     @Published var isSoftwareKeyboardActive = false
-    @Published var isToolbarExpanded = false
     @Published var metricsBadgeText = "待连接"
     @Published var latestRemoteClipboardText: String?
 
+    private var displayState = SessionDisplayState<RDPDecodedFramePresentation>()
     weak var videoView: RemoteDesktopVideoUIView?
     weak var inputView: RemoteSessionInputUIView?
 
@@ -63,6 +63,7 @@ final class RemoteSessionController: ObservableObject {
     private var viewerBackingScale: CGFloat = 2.0
     private var lastSentDisplayRequest: RDPDisplayRequest?
 
+    private var waitingForFirstFrame = true
     private var decodedFramesInWindow = 0
     private var metricsWindowStart = Date()
     private var currentCodecLabel = "RDPGFX"
@@ -210,6 +211,7 @@ final class RemoteSessionController: ObservableObject {
 
         activeSession = session
         certificatePrompt = nil
+        waitingForFirstFrame = true
         decodedFramesInWindow = 0
         metricsWindowStart = Date()
         currentDesktopLabel = "\(desktopSize.width)×\(desktopSize.height)"
@@ -222,11 +224,13 @@ final class RemoteSessionController: ObservableObject {
                     guard let self else {
                         return
                     }
+                    self.displayState.receive(presentation)
                     if self.phase != .connected {
                         self.phase = .connected
                         self.syncInputGate()
-                        self.inputView?.requestHardwareFocus()
+                        self.restoreHardwareFocus()
                     }
+                    guard self.displayState.isActive else { return }
                     self.videoView?.present(presentation)
                     self.recordFrameMetrics(presentation.frame, at: decodedAt)
                 },
@@ -261,6 +265,7 @@ final class RemoteSessionController: ObservableObject {
                 onDisplayControlReady: { session in
                     recipient.deliver { controller in
                         controller.displayControlSession = session
+                        controller.requestFreshFrameIfNeeded()
                         controller.scheduleAutoResizeIfNeeded()
                     }
                 },
@@ -326,6 +331,7 @@ final class RemoteSessionController: ObservableObject {
         displayControlSession = nil
         clipboardSession = nil
         remoteAudioPlayer.reset()
+        displayState.clear()
         videoView?.clear()
         isSoftwareKeyboardActive = false
         if resetError {
@@ -335,13 +341,7 @@ final class RemoteSessionController: ObservableObject {
     }
 
     private func handleSessionEnded(report: RDPConnectionReport) {
-        releaseAllInputs(reason: .sessionEnded)
-        activeSession = nil
-        inputSession = nil
-        displayControlSession = nil
-        clipboardSession = nil
-        remoteAudioPlayer.reset()
-        videoView?.clear()
+        disconnect(resetError: false)
 
         // If a certificate prompt triggered cancellation, keep the prompt visible cleanly.
         if certificatePrompt != nil {
@@ -376,15 +376,49 @@ final class RemoteSessionController: ObservableObject {
 
     // MARK: - Scene & Focus Gate Management
 
-    func handleScenePhaseChange(_ newPhase: ScenePhase) {
-        if newPhase != .active {
+    func setSessionActive(_ active: Bool) {
+        guard displayState.setActive(active) else { return }
+        guard active else {
+            resizeDebounceTask?.cancel()
             releaseAllInputs(reason: .focusLost)
-            _ = arbiter.setGate(open: false)
-        } else {
             syncInputGate()
-            if phase == .connected && !isModalOverlayOpen {
-                inputView?.requestHardwareFocus()
-            }
+            videoView?.clear()
+            return
+        }
+        syncInputGate()
+        guard phase == .connected else { return }
+        refreshDesktop(manual: false)
+        scheduleAutoResizeIfNeeded()
+        restoreHardwareFocus()
+    }
+
+    func restoreHardwareFocus() {
+        if displayState.isActive, phase == .connected, !isModalOverlayOpen {
+            inputView?.requestHardwareFocus()
+        }
+    }
+
+    func restoreVideoSurface(_ view: RemoteDesktopVideoUIView) {
+        guard view === videoView, let frame = displayState.visibleFrame else { return }
+        view.restore(frame)
+    }
+
+    func refreshDesktop(manual: Bool = true) {
+        guard displayState.isActive, phase == .connected else { return }
+        if let videoView { restoreVideoSurface(videoView) }
+        waitingForFirstFrame = true
+        decodedFramesInWindow = 0
+        metricsWindowStart = Date()
+        metricsBadgeText = "缓存画面 · 等待远端更新"
+        requestFreshFrameIfNeeded(manual: manual)
+    }
+
+    private func requestFreshFrameIfNeeded(manual: Bool = false) {
+        guard let displayControlSession, !displayControlSession.isEnded,
+              displayState.takeRefreshRequest(manual: manual) else { return }
+        // Unlike resendLayout(), this won't undo a resolution change made on Windows.
+        if (try? displayControlSession.requestKeyframe()) != true {
+            metricsBadgeText = "等待远端画面更新"
         }
     }
 
@@ -395,9 +429,12 @@ final class RemoteSessionController: ObservableObject {
             || certificatePrompt != nil
     }
 
+    private var acceptsRemoteInput: Bool {
+        displayState.isActive && phase == .connected && inputSession != nil && !isModalOverlayOpen
+    }
+
     func syncInputGate() {
-        let shouldOpen = phase == .connected && inputSession != nil && !isModalOverlayOpen
-        let output = arbiter.setGate(open: shouldOpen)
+        let output = arbiter.setGate(open: acceptsRemoteInput)
         dispatchArbiterOutput(output)
     }
 
@@ -459,7 +496,7 @@ final class RemoteSessionController: ObservableObject {
     // MARK: - Pointer, Scroll & Quick Macros
 
     func handlePointerMove(to point: RDPRemotePoint) {
-        guard phase == .connected, !isModalOverlayOpen else {
+        guard acceptsRemoteInput else {
             return
         }
         guard arbiter.inputState.lastPointerPoint != point else {
@@ -470,7 +507,7 @@ final class RemoteSessionController: ObservableObject {
     }
 
     func handlePointerButton(_ button: RDPPointerButton, isDown: Bool, at point: RDPRemotePoint?) {
-        guard phase == .connected else {
+        guard acceptsRemoteInput else {
             return
         }
         if let event = arbiter.inputState.pointerButton(button, isDown: isDown, at: point) {
@@ -479,7 +516,7 @@ final class RemoteSessionController: ObservableObject {
     }
 
     func handleScroll(deltaX: Double, deltaY: Double, isPrecise: Bool, at point: RDPRemotePoint) {
-        guard phase == .connected, !isModalOverlayOpen else {
+        guard acceptsRemoteInput else {
             return
         }
         var batch: [RDPSlowPathInputEvent] = []
@@ -498,9 +535,10 @@ final class RemoteSessionController: ObservableObject {
     }
 
     func triggerMacro(_ macro: QuickMacroAction) {
+        guard displayState.isActive, phase == .connected else { return }
         releaseAllInputs(reason: .configurationChanged)
         inputSession?.send(macro.slowPathEvents)
-        inputView?.requestHardwareFocus()
+        restoreHardwareFocus()
     }
 
     func sendQuickScancodeTap(_ scancode: RDPKeyboardScancode) {
@@ -563,7 +601,7 @@ final class RemoteSessionController: ObservableObject {
         if isSoftwareKeyboardActive {
             isSoftwareKeyboardActive = false
             syncInputGate()
-            inputView?.requestHardwareFocus()
+            restoreHardwareFocus()
         }
     }
 
@@ -592,8 +630,8 @@ final class RemoteSessionController: ObservableObject {
     }
 
     private func scheduleAutoResizeIfNeeded() {
-        guard draftProfile.resolutionPreset.followsViewSize,
-              phase == .connected || displayControlSession != nil,
+        resizeDebounceTask?.cancel()
+        guard displayState.isActive, draftProfile.resolutionPreset.followsViewSize,
               let displayControlSession
         else {
             return
@@ -606,7 +644,6 @@ final class RemoteSessionController: ObservableObject {
             return
         }
 
-        resizeDebounceTask?.cancel()
         resizeDebounceTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 350_000_000)
             guard !Task.isCancelled, let self else {
@@ -628,8 +665,9 @@ final class RemoteSessionController: ObservableObject {
             metricsBadgeText = "\(currentDesktopLabel) · \(currentCodecLabel) · \(fps)fps"
             decodedFramesInWindow = 0
             metricsWindowStart = timestamp
-        } else if metricsBadgeText.hasPrefix("连接中") {
+        } else if waitingForFirstFrame {
             metricsBadgeText = "\(currentDesktopLabel) · \(currentCodecLabel)"
         }
+        waitingForFirstFrame = false
     }
 }

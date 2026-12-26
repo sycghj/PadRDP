@@ -166,6 +166,12 @@ public struct KeyRemapConfiguration: Codable, Equatable, Sendable {
     public var optionGraveSendsWinTab: Bool
     public var repeatPreset: KeyRepeatPreset
     public var toolbarMacros: [QuickMacroAction]
+    // Optional storage lets synthesized Codable read v1 configurations without losing any settings.
+    private var customMappings: [KeyMapping]?
+    public var mappings: [KeyMapping] {
+        get { customMappings ?? [] }
+        set { customMappings = newValue.isEmpty ? nil : newValue }
+    }
 
     public init(
         commandRole: CommandKeyRole = .windowsKey,
@@ -180,7 +186,8 @@ public struct KeyRemapConfiguration: Codable, Equatable, Sendable {
             .winKey,
             .showDesktop,
             .ctrlAltDelete,
-        ]
+        ],
+        mappings: [KeyMapping] = []
     ) {
         self.commandRole = commandRole
         self.capsLockRole = capsLockRole
@@ -188,6 +195,7 @@ public struct KeyRemapConfiguration: Codable, Equatable, Sendable {
         self.optionGraveSendsWinTab = optionGraveSendsWinTab
         self.repeatPreset = repeatPreset
         self.toolbarMacros = toolbarMacros
+        self.mappings = mappings
     }
 
     /// Translates a single HID usage into its target Windows scancode under the active single-key remap rules.

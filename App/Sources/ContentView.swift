@@ -10,20 +10,19 @@ struct ContentView: View {
         ZStack {
             if controller.isSessionPresented {
                 ActiveSessionView(controller: controller)
-                    .ignoresSafeArea()
             } else {
                 ConnectionLauncherView(controller: controller)
             }
         }
         .sheet(isPresented: $controller.isShowingRemapSheet, onDismiss: {
             controller.syncInputGate()
-            controller.inputView?.requestHardwareFocus()
+            controller.restoreHardwareFocus()
         }) {
             KeyRemapSettingsSheet(controller: controller)
         }
         .sheet(isPresented: $controller.isShowingPasteSheet, onDismiss: {
             controller.syncInputGate()
-            controller.inputView?.requestHardwareFocus()
+            controller.restoreHardwareFocus()
         }) {
             SafeTextPasteSheet(controller: controller)
         }
@@ -232,112 +231,10 @@ private struct ActiveSessionView: View {
             }
 
             FloatingSessionToolbar(controller: controller)
-                .padding(.top, 10)
-                .padding(.horizontal, 12)
+                .padding(10)
         }
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
-    }
-}
-
-private struct FloatingSessionToolbar: View {
-    @ObservedObject var controller: RemoteSessionController
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Button {
-                withAnimation(.snappy(duration: 0.2)) {
-                    controller.isToolbarExpanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: controller.isToolbarExpanded ? "chevron.compact.left" : "keyboard")
-                    Text(controller.metricsBadgeText)
-                        .font(.caption2.monospacedDigit())
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-            }
-            .buttonStyle(.plain)
-
-            if controller.isToolbarExpanded {
-                Divider()
-                    .frame(height: 18)
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(controller.keyRemap.toolbarMacros) { macro in
-                            Button(macro.label) {
-                                controller.triggerMacro(macro)
-                            }
-                            .font(.caption.weight(.medium))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(Color.white.opacity(0.14), in: Capsule())
-                        }
-
-                        Button {
-                            controller.isShowingPasteSheet = true
-                        } label: {
-                            Label("发送文字", systemImage: "doc.on.clipboard")
-                                .font(.caption)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 5)
-                                .background(Color.blue.opacity(0.28), in: Capsule())
-                        }
-
-                        Button {
-                            controller.toggleSoftwareKeyboard()
-                        } label: {
-                            Image(systemName: controller.isSoftwareKeyboardActive ? "keyboard.chevron.compact.down" : "keyboard.badge.ellipsis")
-                                .font(.caption)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(
-                                    controller.isSoftwareKeyboardActive ? Color.green.opacity(0.35) : Color.white.opacity(0.14),
-                                    in: Capsule()
-                                )
-                        }
-
-                        Button {
-                            controller.requestFitScreenResizeNow()
-                        } label: {
-                            Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                .font(.caption)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(Color.white.opacity(0.14), in: Capsule())
-                        }
-
-                        Button {
-                            controller.isShowingRemapSheet = true
-                        } label: {
-                            Image(systemName: "slider.horizontal.3")
-                                .font(.caption)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(Color.white.opacity(0.14), in: Capsule())
-                        }
-
-                        Button(role: .destructive) {
-                            controller.disconnect()
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 5)
-                        }
-                    }
-                }
-            }
-        }
-        .foregroundStyle(.white)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.white.opacity(0.15), lineWidth: 0.5))
     }
 }
 
@@ -352,6 +249,9 @@ private struct RemoteSessionStageRepresentable: UIViewRepresentable {
 
         let videoView = RemoteDesktopVideoUIView()
         videoView.translatesAutoresizingMaskIntoConstraints = false
+        videoView.onAttach = { [weak controller] view in
+            controller?.restoreVideoSurface(view)
+        }
         videoView.onSurfaceGeometryChange = { [weak controller] pointSize, scale in
             controller?.updateViewerGeometry(pointSize: pointSize, backingScale: scale)
         }
@@ -386,7 +286,10 @@ private struct RemoteSessionStageRepresentable: UIViewRepresentable {
     static func dismantleUIView(_ uiView: UIView, coordinator: ()) {
         for subview in uiView.subviews {
             if let inputView = subview as? RemoteSessionInputUIView {
-                inputView.controller?.releaseAllInputs(reason: .focusLost)
+                if inputView.controller?.inputView === inputView {
+                    inputView.controller?.releaseAllInputs(reason: .focusLost)
+                }
+                inputView.controller = nil
             } else if let videoView = subview as? RemoteDesktopVideoUIView {
                 videoView.clear()
             }
@@ -425,6 +328,8 @@ private struct KeyRemapSettingsSheet: View {
                 } footer: {
                     Text("左 Shift (0x2A) 与右 Shift (0x36) 始终保持独立扫描码无缓冲直通，100% 匹配 Windows 小狼毫 / 雾凇拼音原生按键时序。")
                 }
+
+                KeyMappingSection(mappings: $draft.mappings)
 
                 Section("绕开 iPadOS 系统快捷键拦截") {
                     Toggle("Option + Tab 发送 Windows Alt + Tab（切窗口）", isOn: $draft.optionTabSendsAltTab)

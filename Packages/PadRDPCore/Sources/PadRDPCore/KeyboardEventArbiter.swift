@@ -148,12 +148,25 @@ public struct KeyboardEventArbiter: Sendable {
             guard remoteActiveScancodesByUsage[usage] == nil else {
                 return .none
             }
-            let (events, trackedScancodes) = makeKeyDownEvents(for: usage)
-            guard !trackedScancodes.isEmpty else {
-                return .none
+            let events: [RDPSlowPathInputEvent]
+            let trackedScancodes: [RDPKeyboardScancode]
+            let mapping = customMapping(for: usage)
+            if let mapping,
+               let key = HIDKeyboardUsage.scancode(for: mapping.target.usage) {
+                if !mapping.source.modifiers.isEmpty || !mapping.target.modifiers.isEmpty {
+                    // One shot per physical press. Remember the consumed key until its up,
+                    // without making it a repeat candidate or releasing the target twice.
+                    remoteActiveScancodesByUsage[usage] = []
+                    return KeyboardArbiterOutput(events: tap(key, with: mapping.target.modifiers))
+                }
+                events = [inputState.keyboard(scancode: key, isReleased: false)]
+                trackedScancodes = [key]
+            } else {
+                (events, trackedScancodes) = makeKeyDownEvents(for: usage)
             }
+            guard !trackedScancodes.isEmpty else { return .none }
             remoteActiveScancodesByUsage[usage] = trackedScancodes
-            let restartsRepeat = noteRepeatDown(usage)
+            let restartsRepeat = noteRepeatDown(usage, target: mapping?.target.usage ?? usage)
             return KeyboardArbiterOutput(
                 events: events,
                 restartsRepeatTimer: restartsRepeat,
@@ -164,8 +177,12 @@ public struct KeyboardEventArbiter: Sendable {
             guard let activeScancodes = remoteActiveScancodesByUsage.removeValue(forKey: usage) else {
                 return .none
             }
-            let events = activeScancodes.reversed().map { scancode in
-                inputState.keyboard(scancode: scancode, isReleased: true)
+            // Two physical keys may now own the same Windows key. Only the last one releases it.
+            var events: [RDPSlowPathInputEvent] = []
+            for code in activeScancodes.reversed() where inputState.isScancodePressed(code) {
+                if !remoteActiveScancodesByUsage.values.contains(where: { $0.contains(code) }) {
+                    events.append(inputState.keyboard(scancode: code, isReleased: true))
+                }
             }
             let restartsRepeat = noteRepeatUp(usage)
             return KeyboardArbiterOutput(
@@ -243,6 +260,41 @@ public struct KeyboardEventArbiter: Sendable {
         }
     }
 
+    private func customMapping(for usage: UInt16) -> KeyMapping? {
+        guard !configuration.mappings.isEmpty, KeyChord.availableKeys.contains(usage) else { return nil }
+        // Match only modifiers accepted from their authoritative source, never GC duplicates
+        // or keys still physically down after focus loss. Explicit rules override built-ins.
+        let modifiers = Set(remoteActiveScancodesByUsage.keys.compactMap { ShortcutModifier(usage: $0) })
+        let source = KeyChord(usage, modifiers: modifiers)
+        return configuration.mappings.first { $0.source == source && KeyChord.availableKeys.contains($0.target.usage) }
+    }
+
+    private mutating func tap(_ key: RDPKeyboardScancode, with modifiers: Set<ShortcutModifier>) -> [RDPSlowPathInputEvent] {
+        // Preserve already-held matching modifiers (including right Shift). Temporarily lift
+        // only the unwanted remote ones, then restore the exact pre-tap state.
+        var lifted: [RDPKeyboardScancode] = []
+        var added: [RDPKeyboardScancode] = []
+        for modifier in ShortcutModifier.allCases {
+            let codes = modifier.scancodes
+            let held = [codes.left, codes.right].filter { inputState.isScancodePressed($0) }
+            if !modifiers.contains(modifier) {
+                lifted.append(contentsOf: held)
+            } else if held.isEmpty {
+                added.append(codes.left)
+            }
+        }
+        var events = lifted.reversed().map { inputState.keyboard(scancode: $0, isReleased: true) }
+        events += added.map { inputState.keyboard(scancode: $0, isReleased: false) }
+        let alreadyDown = inputState.isScancodePressed(key)
+        events.append(inputState.keyboard(scancode: key, isReleased: false))
+        if !alreadyDown {
+            events.append(inputState.keyboard(scancode: key, isReleased: true))
+        }
+        events += added.reversed().map { inputState.keyboard(scancode: $0, isReleased: true) }
+        events += lifted.map { inputState.keyboard(scancode: $0, isReleased: false) }
+        return events
+    }
+
     private func isOptionHeldOnRemote() -> Bool {
         inputState.isScancodePressed(WindowsScancode.leftAlt)
             || inputState.isScancodePressed(WindowsScancode.rightAlt)
@@ -288,10 +340,8 @@ public struct KeyboardEventArbiter: Sendable {
         return ([inputState.keyboard(scancode: scancode, isReleased: false)], [scancode])
     }
 
-    private mutating func noteRepeatDown(_ usage: UInt16) -> Bool {
-        // Caps Lock remapped to Escape becomes repeatable only if target isn't a lock/modifier;
-        // standard lock keys & modifiers never repeat.
-        guard HIDKeyboardUsage.repeatsWhenHeld(usage) else {
+    private mutating func noteRepeatDown(_ usage: UInt16, target: UInt16) -> Bool {
+        guard HIDKeyboardUsage.repeatsWhenHeld(usage), HIDKeyboardUsage.repeatsWhenHeld(target) else {
             return false
         }
         repeatCandidates.removeAll { $0 == usage }

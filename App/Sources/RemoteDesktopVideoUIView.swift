@@ -10,7 +10,7 @@ import UIKit
 @MainActor
 final class RemoteDesktopVideoUIView: UIView {
     private let videoContainer = CALayer()
-    let displayLayer = AVSampleBufferDisplayLayer()
+    private var displayLayer = AVSampleBufferDisplayLayer()
     private let sampleBufferFactory = RDPFrameSampleBufferFactory()
 
     private var lastPresentation: RDPDecodedFramePresentation?
@@ -22,6 +22,7 @@ final class RemoteDesktopVideoUIView: UIView {
     nonisolated(unsafe) private var displayLayerObservers: [any NSObjectProtocol] = []
 
     var onSurfaceGeometryChange: ((_ pointSize: CGSize, _ backingScale: CGFloat) -> Void)?
+    var onAttach: ((RemoteDesktopVideoUIView) -> Void)?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -69,11 +70,37 @@ final class RemoteDesktopVideoUIView: UIView {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
+        guard window != nil else {
+            clear()
+            return
+        }
         layOutVideoLayer()
         reportGeometryIfNeeded()
+        onAttach?(self)
+    }
+
+    /// A suspended layer can lose its displayed image without reporting a decoder failure.
+    /// Don't let an asynchronous flush of the old layer remove the newly enqueued image.
+    func restore(_ presentation: RDPDecodedFramePresentation) {
+        guard window != nil else { return }
+        for token in displayLayerObservers {
+            NotificationCenter.default.removeObserver(token)
+        }
+        displayLayer.removeFromSuperlayer()
+        displayLayer = AVSampleBufferDisplayLayer()
+        sampleBufferFactory.reset()
+        installDisplayLayer()
+        layOutVideoLayer()
+        present(presentation)
     }
 
     func present(_ presentation: RDPDecodedFramePresentation) {
+        guard window != nil else { return }
+        didResendLastPresentation = false
+        enqueue(presentation)
+    }
+
+    private func enqueue(_ presentation: RDPDecodedFramePresentation) {
         let frameSize = CGSize(
             width: Int(presentation.frame.width),
             height: Int(presentation.frame.height)
@@ -93,7 +120,6 @@ final class RemoteDesktopVideoUIView: UIView {
         do {
             let sampleBuffer = try sampleBufferFactory.makeSampleBuffer(for: presentation)
             lastPresentation = presentation
-            didResendLastPresentation = false
             enqueueSampleBuffer(sampleBuffer)
             if sizeChanged {
                 layOutVideoLayer()
@@ -117,11 +143,14 @@ final class RemoteDesktopVideoUIView: UIView {
         backgroundColor = .black
         isOpaque = true
         isUserInteractionEnabled = false
+        layer.addSublayer(videoContainer)
+        installDisplayLayer()
+    }
 
+    private func installDisplayLayer() {
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = UIColor.black.cgColor
         videoContainer.addSublayer(displayLayer)
-        layer.addSublayer(videoContainer)
         observeDisplayLayer()
     }
 
@@ -189,7 +218,7 @@ final class RemoteDesktopVideoUIView: UIView {
             return
         }
         didResendLastPresentation = true
-        present(lastPresentation)
+        enqueue(lastPresentation)
     }
 
     private var rendererFailed: Bool {

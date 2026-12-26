@@ -49,8 +49,8 @@ final class RemoteSessionInputUIView: UIView, UIGestureRecognizerDelegate {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window != nil {
-            requestHardwareFocus()
-        } else {
+            controller?.restoreHardwareFocus()
+        } else if controller?.inputView === self {
             controller?.releaseAllInputs(reason: .focusLost)
         }
     }
@@ -87,7 +87,8 @@ final class RemoteSessionInputUIView: UIView, UIGestureRecognizerDelegate {
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         var unhandled: Set<UIPress> = []
-        for press in presses {
+        // UIKit batches presses in a Set. Resolve modifiers before matching the main key.
+        for press in presses.sorted(by: { Self.pressOrder($0) < Self.pressOrder($1) }) {
             if let usage = Self.hidUsage(from: press),
                HIDKeyboardUsage.scancode(for: usage) != nil
             {
@@ -120,7 +121,7 @@ final class RemoteSessionInputUIView: UIView, UIGestureRecognizerDelegate {
 
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         var unhandled: Set<UIPress> = []
-        for press in presses {
+        for press in presses.sorted(by: { Self.pressOrder($0) > Self.pressOrder($1) }) {
             if let usage = Self.hidUsage(from: press),
                HIDKeyboardUsage.scancode(for: usage) != nil
             {
@@ -148,6 +149,11 @@ final class RemoteSessionInputUIView: UIView, UIGestureRecognizerDelegate {
         if !unhandled.isEmpty {
             super.pressesCancelled(unhandled, with: event)
         }
+    }
+
+    private static func pressOrder(_ press: UIPress) -> (Int, UInt16) {
+        let usage = hidUsage(from: press) ?? 0
+        return (HIDKeyboardUsage.isModifier(usage) ? 0 : 1, usage)
     }
 
     private static func hidUsage(from press: UIPress) -> UInt16? {
