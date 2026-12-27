@@ -1,3 +1,4 @@
+import AVFAudio
 import Combine
 import PadRDPCore
 import SwiftUI
@@ -30,6 +31,18 @@ private struct SessionLifecycle: ViewModifier {
                 case .inactive: controller.setSessionActivity(.inactive)
                 @unknown default: controller.setSessionActivity(.inactive)
                 }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)
+                .receive(on: DispatchQueue.main)) { notification in
+                controller.microphone.interruption(notification)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
+                .receive(on: DispatchQueue.main)) { _ in
+                controller.microphone.routeChanged()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.mediaServicesWereResetNotification)
+                .receive(on: DispatchQueue.main)) { _ in
+                controller.microphone.routeChanged(reset: true)
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
                 controller.setSessionActivity(.inactive)

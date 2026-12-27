@@ -62,7 +62,19 @@ git push -u origin main
 
 ---
 
+### 在 Windows 使用 iPad 麦克风
+
+1. 在主机配置中打开「将 iPad 麦克风重定向到 Windows」，重新连接。这个选项默认关闭，和「远程音频回传」互相独立。
+2. 在 iPad 上允许录音。在 Windows 的「设置 → 系统 → 声音 → 输入」选择远程音频，打开录音机或 FlowVoice。远端请求录音后，悬浮栏会显示橙色麦克风。
+3. 展开悬浮栏，点麦克风即可静音或恢复。切出前台会停止采集，返回后仅在未静音且远端仍请求录音时恢复。断开会话后不保留临时静音状态。
+
+若曾拒绝授权，可点悬浮栏的「打开设置」允许麦克风，再重新打开 Windows 录音应用。远端须允许音频采集重定向，并提供 8–48 kHz、单声道或双声道的 16 位 PCM。客户端不将音频保存到文件。重签工具须保留 `Info.plist` 的 `NSMicrophoneUsageDescription`，无需特殊 entitlement 或后台录音权限。
+
 ## 4. 目录结构与自定义二次开发指南
+
+**本地构建**（macOS、Xcode 26、Swift 6.2+）：先在仓库根目录执行 `bash Scripts/prepare-rdpkit.sh`，再执行 `swift test --package-path Packages/PadRDPCore` 或 `xcodegen generate`。Actions 的测试和打包任务都会自动执行准备步骤。
+
+RDPKit 0.11.0 已支持自定义动态通道，但未声明 `INFO_AUDIOCAPTURE`。准备脚本校验固定提交，在忽略的 `Packages/PadRDPCore/Vendor/RDPKit` 中应用 `Scripts/rdpkit-audio-input.patch`，不改动全局 SwiftPM 缓存。补丁仅在注册 `AUDIO_INPUT` 时声明采集能力，并提供通道可写状态。协议实现见 `AudioInputChannel.swift`（[MS-RDPEAI](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeai/d04ffa42-5a0f-4f80-abb1-cc26f71c9452)）。
 
 想自己加任何新快捷键、宏按钮或手势，直接在 Windows 编辑器改对应 Swift 文件并 `git push` 即可：
 

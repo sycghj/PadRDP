@@ -37,11 +37,14 @@ jobs:
           done
           swift --version
 
+      - name: Prepare RDPKit with audio input support
+        run: bash Scripts/prepare-rdpkit.sh
+
       - name: Cache SwiftPM test build
         uses: actions/cache@v4
         with:
           path: Packages/PadRDPCore/.build
-          key: spm-tests-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Packages/PadRDPCore/Package.swift') }}
+          key: spm-tests-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Packages/PadRDPCore/Package.swift', 'Scripts/rdpkit-audio-input.patch', 'Scripts/prepare-rdpkit.sh') }}
           restore-keys: |
             spm-tests-${{ runner.os }}-${{ runner.arch }}-
 
@@ -74,15 +77,18 @@ jobs:
           xcodebuild -version
           swift --version
 
+      - name: Prepare RDPKit with audio input support
+        run: bash Scripts/prepare-rdpkit.sh
+
       - name: Cache iOS SourcePackages & DerivedData
         uses: actions/cache@v4
         with:
           path: |
             build/SourcePackages
             build/DerivedData
-          key: ios-ipa-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Packages/PadRDPCore/Package.swift') }}-${{ github.sha }}
+          key: ios-ipa-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Packages/PadRDPCore/Package.swift', 'Scripts/rdpkit-audio-input.patch', 'Scripts/prepare-rdpkit.sh') }}-${{ github.sha }}
           restore-keys: |
-            ios-ipa-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Packages/PadRDPCore/Package.swift') }}-
+            ios-ipa-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Packages/PadRDPCore/Package.swift', 'Scripts/rdpkit-audio-input.patch', 'Scripts/prepare-rdpkit.sh') }}-
             ios-ipa-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Generate Xcode project via prebuilt XcodeGen
@@ -121,6 +127,7 @@ jobs:
             exit 1
           fi
           rm -rf build/ipa PadRDP-unsigned.ipa
+          /usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' "$APP_PATH/Info.plist" | grep -q .
           mkdir -p build/ipa/Payload
           cp -R "$APP_PATH" build/ipa/Payload/PadRDP.app
           (cd build/ipa && ditto -c -k --sequesterRsrc --keepParent Payload ../../PadRDP-unsigned.ipa)

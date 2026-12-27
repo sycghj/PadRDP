@@ -1,9 +1,18 @@
 import PadRDPCore
 import SwiftUI
+import UIKit
 
 struct FloatingSessionToolbar: View {
     private enum Mode { case expanded, badge, grip }
     @ObservedObject var controller: RemoteSessionController
+    @ObservedObject private var microphone: SessionMicrophone
+    @Environment(\.openURL) private var openURL
+
+    init(controller: RemoteSessionController) {
+        self.controller = controller
+        self.microphone = controller.microphone
+    }
+
     @State private var mode = Mode.badge
     @State private var placement = SessionToolbarPlacement()
     @GestureState private var translation: CGSize = .zero
@@ -57,7 +66,11 @@ struct FloatingSessionToolbar: View {
                 placement = placement.moved(by: value.translation, in: area, bar: size)
             }
         return HStack(spacing: 6) {
-            Image(systemName: mode == .expanded ? "chevron.compact.left" : "keyboard")
+            if microphone.status == .recording {
+                Image(systemName: "mic.fill").foregroundStyle(.orange)
+            } else {
+                Image(systemName: mode == .expanded ? "chevron.compact.left" : "keyboard")
+            }
             if mode == .badge {
                 Text(controller.metricsBadgeText)
                     .font(.caption2.monospacedDigit())
@@ -70,7 +83,7 @@ struct FloatingSessionToolbar: View {
         .gesture(drag.exclusively(before: TapGesture().onEnded { _ in toggle() }))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(mode == .expanded ? "折叠连接栏" : "展开连接栏")
-        .accessibilityValue(controller.metricsBadgeText)
+        .accessibilityValue(controller.metricsBadgeText + "，" + microphone.status.title)
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { toggle() }
     }
@@ -78,6 +91,23 @@ struct FloatingSessionToolbar: View {
     private var controls: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
+                if microphone.status != .disabled {
+                    Button {
+                        if microphone.status == .denied, let url = URL(string: UIApplication.openSettingsURLString) {
+                            openURL(url)
+                        } else {
+                            microphone.toggle()
+                            controller.restoreHardwareFocus()
+                        }
+                    } label: {
+                        Label(microphone.status.title, systemImage: microphone.status == .recording ? "mic.fill" :
+                            (microphone.status == .waiting ? "mic" : "mic.slash"))
+                            .font(.caption)
+                            .foregroundStyle(microphone.status == .recording ? Color.orange : Color.white)
+                            .padding(.horizontal, 9)
+                            .frame(height: 44)
+                    }
+                }
                 Button {
                     controller.refreshDesktop()
                 } label: {

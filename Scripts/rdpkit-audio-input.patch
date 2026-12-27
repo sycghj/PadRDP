@@ -1,0 +1,79 @@
+diff --git a/Sources/RDPKit/ChannelConnection.swift b/Sources/RDPKit/ChannelConnection.swift
+index 3d753c9..e62736b 100644
+--- a/Sources/RDPKit/ChannelConnection.swift
++++ b/Sources/RDPKit/ChannelConnection.swift
+@@ -127,4 +127,5 @@ extension RDPClientConnection {
+             passwordCookie: configuration.redirectionPasswordCookie,
+             audioPlaybackEnabled: configuration.audioPlaybackEnabled,
++            audioCaptureEnabled: configuration.audioCaptureEnabled,
+             autoReconnectCookie: configuration.autoReconnectCookie,
+             requestsRemoteApp: configuration.remoteApp != nil
+diff --git a/Sources/RDPKit/ClientInfo.swift b/Sources/RDPKit/ClientInfo.swift
+index fa1bf10..83927b3 100644
+--- a/Sources/RDPKit/ClientInfo.swift
++++ b/Sources/RDPKit/ClientInfo.swift
+@@ -20,4 +20,5 @@ struct RDPClientInfoPDU: Equatable, Sendable {
+     var clientDirectory: String
+     var audioPlaybackEnabled: Bool
++    var audioCaptureEnabled: Bool
+     /// Asks the server to reconnect to the cookie's session ([MS-RDPBCGR] 5.5).
+     var autoReconnectCookie: RDPAutoReconnectCookie?
+@@ -32,4 +33,5 @@ struct RDPClientInfoPDU: Equatable, Sendable {
+         clientDirectory: String = "RDPKit",
+         audioPlaybackEnabled: Bool = false,
++        audioCaptureEnabled: Bool = false,
+         autoReconnectCookie: RDPAutoReconnectCookie? = nil,
+         requestsRemoteApp: Bool = false
+@@ -40,4 +42,5 @@ struct RDPClientInfoPDU: Equatable, Sendable {
+         self.clientDirectory = clientDirectory
+         self.audioPlaybackEnabled = audioPlaybackEnabled
++        self.audioCaptureEnabled = audioCaptureEnabled
+         self.autoReconnectCookie = autoReconnectCookie
+         self.requestsRemoteApp = requestsRemoteApp
+@@ -147,4 +150,7 @@ struct RDPClientInfoPDU: Equatable, Sendable {
+             flags |= RDPClientInfoFlags.noAudioPlayback
+         }
++        if audioCaptureEnabled {
++            flags |= RDPClientInfoFlags.audioCapture
++        }
+         if requestsRemoteApp {
+             flags |= RDPClientInfoFlags.remoteApp | RDPClientInfoFlags.enhancedRemoteApp
+@@ -170,4 +176,5 @@ private enum RDPClientInfoFlags {
+     static let mouseHasWheel: UInt32 = 0x0002_0000
+     static let noAudioPlayback: UInt32 = 0x0008_0000
++    static let audioCapture: UInt32 = 0x0020_0000 // INFO_AUDIOCAPTURE [MS-RDPBCGR] 2.2.1.11.1.1
+     static let enhancedRemoteApp: UInt32 = 0x0200_0000
+ }
+diff --git a/Sources/RDPKit/ConnectionConfiguration.swift b/Sources/RDPKit/ConnectionConfiguration.swift
+index 2c8ce30..b8915bd 100644
+--- a/Sources/RDPKit/ConnectionConfiguration.swift
++++ b/Sources/RDPKit/ConnectionConfiguration.swift
+@@ -170,4 +170,9 @@ public struct RDPConnectionConfiguration: Sendable, Equatable {
+     /// channels (RDPGFX, DisplayControl, Audio) are always handled by RDPKit directly.
+     public var customDynamicChannels: Set<String>
++
++    /// [MS-RDPEAI] 2.1. Advertise capture only when the caller supplies this listener.
++    public static let audioInputChannelName = "AUDIO_INPUT"
++    var audioCaptureEnabled: Bool { customDynamicChannels.contains(Self.audioInputChannelName) }
++
+     /// Makes the session a RemoteApp session that starts this program: the server sends the
+     /// program's windows in place of a desktop ([MS-RDPERP]), which `onRemoteAppEvent` describes.
+@@ -457,5 +462,5 @@ public struct RDPConnectionConfiguration: Sendable, Equatable {
+             channels.append(.cliprdr)
+         }
+-        if audioPlaybackEnabled || !sharedDrives.isEmpty {
++        if audioPlaybackEnabled || audioCaptureEnabled || !sharedDrives.isEmpty {
+             channels.append(.rdpdr)
+             // Windows 11 sends nothing on rdpdr unless rdpsnd is joined too (FreeRDP joins
+diff --git a/Sources/RDPKit/CustomDynamicChannel.swift b/Sources/RDPKit/CustomDynamicChannel.swift
+index c4f5023..66bca66 100644
+--- a/Sources/RDPKit/CustomDynamicChannel.swift
++++ b/Sources/RDPKit/CustomDynamicChannel.swift
+@@ -46,4 +46,7 @@ public final class RDPDynamicChannelSession: @unchecked Sendable {
+     }
+
++    /// A hint for live media producers to drop whole frames under transport backpressure.
++    public var isWritable: Bool { channel.isWritable && !isEnded }
++
+     /// Sends `payload` on this dynamic virtual channel, splitting it into DataFirst / Data PDUs
+     /// as needed ([MS-RDPEDYC] 2.2.3). Returns `false` once the channel ``isEnded`` or when

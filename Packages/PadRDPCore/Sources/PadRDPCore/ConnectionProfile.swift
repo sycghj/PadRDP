@@ -78,6 +78,12 @@ public struct ConnectionProfile: Codable, Equatable, Identifiable, Sendable {
     /// to clear its current clipboard (which would disturb FlowVoice / host clipboard state).
     public var clipboardChannelEnabled: Bool
     public var audioPlaybackEnabled: Bool
+    // Optional storage lets Codable read v1 profiles without losing their IDs/Keychain links.
+    private var microphoneEnabled: Bool?
+    public var microphoneRedirectionEnabled: Bool {
+        get { microphoneEnabled == true }
+        set { microphoneEnabled = newValue ? true : nil }
+    }
 
     public init(
         id: UUID = UUID(),
@@ -89,7 +95,8 @@ public struct ConnectionProfile: Codable, Equatable, Identifiable, Sendable {
         resolutionPreset: DisplayResolutionPreset = .autoRetina,
         graphicsProfile: RDPGraphicsCapabilityProfile = .automatic,
         clipboardChannelEnabled: Bool = false,
-        audioPlaybackEnabled: Bool = false
+        audioPlaybackEnabled: Bool = false,
+        microphoneRedirectionEnabled: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -101,6 +108,7 @@ public struct ConnectionProfile: Codable, Equatable, Identifiable, Sendable {
         self.graphicsProfile = graphicsProfile
         self.clipboardChannelEnabled = clipboardChannelEnabled
         self.audioPlaybackEnabled = audioPlaybackEnabled
+        self.microphoneRedirectionEnabled = microphoneRedirectionEnabled
     }
 
     public var identity: RDPConnectionIdentity {

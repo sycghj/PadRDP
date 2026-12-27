@@ -165,6 +165,10 @@ private struct ConnectionLauncherView: View {
                     }
                     Toggle("启用 RDP 剪贴板通道（注意：Win11 建连时会清空远端剪贴板）", isOn: $controller.draftProfile.clipboardChannelEnabled)
                     Toggle("启用远程音频回传", isOn: $controller.draftProfile.audioPlaybackEnabled)
+                    Toggle("将 iPad 麦克风重定向到 Windows", isOn: $controller.draftProfile.microphoneRedirectionEnabled)
+                    Text("默认关闭。开启后，远端应用可在 PadRDP 位于前台时使用麦克风。展开悬浮栏可随时静音，本次静音不影响下次连接。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 Section {

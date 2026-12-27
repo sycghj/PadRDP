@@ -15,7 +15,8 @@ let package = Package(
         ),
     ],
     dependencies: [
-        .package(url: "https://github.com/steelbrain/RDPKit.git", exact: "0.11.0"),
+        // Pinned 0.11.0 + INFO_AUDIOCAPTURE. Run bash Scripts/prepare-rdpkit.sh first.
+        .package(path: "Vendor/RDPKit"),
     ],
     targets: [
         .target(
@@ -26,7 +27,7 @@ let package = Package(
         ),
         .testTarget(
             name: "PadRDPCoreTests",
-            dependencies: ["PadRDPCore"]
+            dependencies: ["PadRDPCore", .product(name: "RDPKit", package: "RDPKit")]
         ),
     ]
 )
