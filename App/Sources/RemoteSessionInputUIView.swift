@@ -11,16 +11,32 @@ import UIKit
 /// without invoking the local iPadOS Chinese/English IME, candidate bar, or autocorrect buffer.
 @MainActor
 final class RemoteSessionInputUIView: UIView, UIGestureRecognizerDelegate {
-    weak var controller: RemoteSessionController?
+    weak var controller: RemoteSessionController? {
+        didSet {
+            if controller == nil { detachMouseInputs() }
+        }
+    }
     weak var videoView: RemoteDesktopVideoUIView?
 
     /// Dedicated hidden text proxy activated ONLY when the user manually taps "软键盘" on the floating bar.
     private let softKeyboardField = UITextField(frame: CGRect(x: -100, y: -100, width: 10, height: 10))
-    private var activeTouchButtons: Set<RDPPointerButton> = []
+    private var pointerButtons = PointerButtonRouter()
+    private var isTrackingTouch = false
+    private var mouseInputs: [ObjectIdentifier: GCControllerButtonInput] = [:]
     private var lastScrollTranslation: CGPoint = .zero
     private var lastTwoFingerPanTranslation: CGPoint = .zero
 
-    nonisolated(unsafe) private var gcObservers: [any NSObjectProtocol] = []
+    // Owned and populated by this main-actor view. The bag can unregister its own
+    // tokens in deinit without exposing mutable state outside the actor.
+    private final class InputObservers {
+        var tokens: [any NSObjectProtocol] = []
+
+        deinit {
+            for token in tokens { NotificationCenter.default.removeObserver(token) }
+        }
+    }
+
+    private let observers = InputObservers()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -29,17 +45,12 @@ final class RemoteSessionInputUIView: UIView, UIGestureRecognizerDelegate {
         configureGestures()
         configureSoftKeyboardProxy()
         configureGameControllerKeyboard()
+        observeMouseChanges()
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         nil
-    }
-
-    deinit {
-        for observer in gcObservers {
-            NotificationCenter.default.removeObserver(observer)
-        }
     }
 
     override var canBecomeFirstResponder: Bool {
@@ -49,14 +60,20 @@ final class RemoteSessionInputUIView: UIView, UIGestureRecognizerDelegate {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window != nil {
+            refreshMouseInputs()
             controller?.restoreHardwareFocus()
-        } else if controller?.inputView === self {
-            controller?.releaseAllInputs(reason: .focusLost)
+        } else {
+            detachMouseInputs()
+            if controller?.inputView === self {
+                controller?.releaseAllInputs(reason: .focusLost)
+            }
         }
     }
 
     override func resignFirstResponder() -> Bool {
-        controller?.releaseAllInputs(reason: .focusLost)
+        if controller?.inputView === self {
+            controller?.releaseAllInputs(reason: .focusLost)
+        }
         return super.resignFirstResponder()
     }
 
@@ -68,6 +85,7 @@ final class RemoteSessionInputUIView: UIView, UIGestureRecognizerDelegate {
             _ = becomeFirstResponder()
         }
         reconcileGCKeyboardSnapshot()
+        refreshMouseInputs()
     }
 
     func setSoftwareKeyboardVisible(_ visible: Bool) {
@@ -191,7 +209,7 @@ final class RemoteSessionInputUIView: UIView, UIGestureRecognizerDelegate {
             }
         }
 
-        gcObservers = [connectToken, disconnectToken]
+        observers.tokens.append(contentsOf: [connectToken, disconnectToken])
     }
 
     private func attachCoalescedGCKeyboard() {
@@ -226,6 +244,86 @@ final class RemoteSessionInputUIView: UIView, UIGestureRecognizerDelegate {
             }
         }
         controller?.reconcilePhysicalKeyboardSnapshot(held)
+    }
+
+    // MARK: - Physical Mouse Side Buttons
+
+    private func observeMouseChanges() {
+        let center = NotificationCenter.default
+        for name in [Notification.Name.GCMouseDidConnect, .GCMouseDidDisconnect] {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                let removed = note.name == .GCMouseDidDisconnect
+                    ? (note.object as? GCMouse).map(ObjectIdentifier.init) : nil
+                MainActor.assumeIsolated {
+                    self?.refreshMouseInputs(excluding: removed)
+                }
+            }
+            observers.tokens.append(token)
+        }
+        for name in [UIWindow.didResignKeyNotification, UIWindow.didBecomeKeyNotification] {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                let id = (note.object as? UIWindow).map(ObjectIdentifier.init)
+                MainActor.assumeIsolated {
+                    guard let self, let window = self.window, ObjectIdentifier(window) == id,
+                          self.controller?.inputView === self else { return }
+                    if name == UIWindow.didResignKeyNotification {
+                        self.controller?.releaseAllInputs(reason: .focusLost)
+                    } else {
+                        self.controller?.restoreHardwareFocus()
+                    }
+                }
+            }
+            observers.tokens.append(token)
+        }
+    }
+
+    private func refreshMouseInputs(excluding removed: ObjectIdentifier? = nil) {
+        guard window != nil, controller?.inputView === self else { return }
+        var inputs: [ObjectIdentifier: GCControllerButtonInput] = [:]
+        var bindings: [ObjectIdentifier: RDPPointerButton] = [:]
+        for mouse in GCMouse.mice() where ObjectIdentifier(mouse) != removed {
+            guard let auxiliary = mouse.mouseInput?.auxiliaryButtons, !auxiliary.isEmpty else { continue }
+            // Serialize physical edges with UIKit and focus changes, without a Task per edge.
+            mouse.handlerQueue = .main
+            for (input, button) in zip(auxiliary, PointerButtonRouter.auxiliaryButtons) {
+                let id = ObjectIdentifier(input)
+                inputs[id] = input
+                bindings[id] = button
+                if mouseInputs[id] == nil {
+                    input.pressedChangedHandler = { @Sendable [weak self] _, _, pressed in
+                        MainActor.assumeIsolated {
+                            self?.handleAuxiliaryButton(id, pressed: pressed)
+                        }
+                    }
+                }
+            }
+        }
+        for (id, input) in mouseInputs where inputs[id] == nil {
+            input.pressedChangedHandler = nil
+        }
+        mouseInputs = inputs
+        let changes = pointerButtons.bindAuxiliary(bindings, mouseDisconnected: removed != nil)
+        sendButtonChanges(changes, at: nil)
+    }
+
+    private func handleAuxiliaryButton(_ id: ObjectIdentifier, pressed: Bool) {
+        guard let controller, controller.inputView === self else { return }
+        if pressed {
+            guard controller.acceptsRemoteInput, isFirstResponder, window?.isKeyWindow == true else { return }
+        }
+        sendButtonChanges(pointerButtons.updateAuxiliary(id, pressed: pressed), at: nil)
+    }
+
+    func detachMouseInputs() {
+        for input in mouseInputs.values { input.pressedChangedHandler = nil }
+        mouseInputs.removeAll()
+        pointerButtons = PointerButtonRouter()
+        isTrackingTouch = false
+    }
+
+    func resetPointerButtons() {
+        pointerButtons.reset()
+        isTrackingTouch = false
     }
 
     // MARK: - Mouse / Trackpad / Direct Touch Pointer
@@ -323,6 +421,7 @@ final class RemoteSessionInputUIView: UIView, UIGestureRecognizerDelegate {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard controller?.acceptsRemoteInput == true else { return }
         if !softKeyboardField.isFirstResponder, !isFirstResponder {
             _ = becomeFirstResponder()
         }
@@ -339,11 +438,8 @@ final class RemoteSessionInputUIView: UIView, UIGestureRecognizerDelegate {
             return
         }
         controller?.handlePointerMove(to: remote)
-        let buttons = Self.buttons(
-            from: event?.buttonMask,
-            isIndirectPointer: touch.type == .indirectPointer
-        )
-        updatePressedButtons(to: buttons, at: remote)
+        isTrackingTouch = true
+        updateTouchButtons(touch, mask: event?.buttonMask ?? [], at: remote)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -354,12 +450,8 @@ final class RemoteSessionInputUIView: UIView, UIGestureRecognizerDelegate {
         guard let remote = remotePoint(for: localPoint, clampOutside: true) else {
             return
         }
-        if !activeTouchButtons.isEmpty, let event, !event.buttonMask.isEmpty {
-            let currentButtons = Self.buttons(
-                from: event.buttonMask,
-                isIndirectPointer: touch.type == .indirectPointer
-            )
-            updatePressedButtons(to: currentButtons, at: remote)
+        if isTrackingTouch, let event, !event.buttonMask.isEmpty {
+            updateTouchButtons(touch, mask: event.buttonMask, at: remote)
         }
         controller?.handlePointerMove(to: remote)
     }
@@ -379,39 +471,26 @@ final class RemoteSessionInputUIView: UIView, UIGestureRecognizerDelegate {
         releaseActiveTouchButtons(at: remote)
     }
 
-    private static func buttons(from mask: UIEvent.ButtonMask?, isIndirectPointer: Bool) -> Set<RDPPointerButton> {
-        guard isIndirectPointer, let mask, !mask.isEmpty else {
-            // Direct finger touch or trackpad tap-to-click defaults to primary (left) button.
-            return [.left]
-        }
-        var result = Set<RDPPointerButton>()
-        if mask.contains(.primary) {
-            result.insert(.left)
-        }
-        if mask.contains(.secondary) {
-            result.insert(.right)
-        }
-        if mask.contains(.button(3)) {
-            result.insert(.middle)
-        }
-        return result.isEmpty ? [.left] : result
-    }
-
-    private func updatePressedButtons(to nextButtons: Set<RDPPointerButton>, at point: RDPRemotePoint?) {
-        for button in RDPPointerButton.allCases where activeTouchButtons.contains(button) && !nextButtons.contains(button) {
-            controller?.handlePointerButton(button, isDown: false, at: point)
-        }
-        for button in RDPPointerButton.allCases where nextButtons.contains(button) && !activeTouchButtons.contains(button) {
-            controller?.handlePointerButton(button, isDown: true, at: point)
-        }
-        activeTouchButtons = nextButtons
+    private func updateTouchButtons(_ touch: UITouch, mask: UIEvent.ButtonMask, at point: RDPRemotePoint) {
+        let buttons = PointerButtonRouter.touchButtons(
+            isIndirect: touch.type == .indirectPointer, hasMask: !mask.isEmpty
+        ) { mask.contains(.button($0)) }
+        sendButtonChanges(pointerButtons.updateTouch(buttons), at: point)
     }
 
     private func releaseActiveTouchButtons(at point: RDPRemotePoint?) {
-        guard !activeTouchButtons.isEmpty else {
-            return
+        isTrackingTouch = false
+        sendButtonChanges(pointerButtons.updateTouch([]), at: point)
+    }
+
+    private func sendButtonChanges(_ changes: [PointerButtonRouter.Transition], at point: RDPRemotePoint?) {
+        guard controller?.inputView === self else { return }
+        for change in changes {
+            switch change {
+            case let .down(button): controller?.handlePointerButton(button, isDown: true, at: point)
+            case let .up(button): controller?.handlePointerButton(button, isDown: false, at: point)
+            }
         }
-        updatePressedButtons(to: [], at: point)
     }
 
     private func remotePoint(for localPoint: CGPoint, clampOutside: Bool) -> RDPRemotePoint? {

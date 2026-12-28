@@ -41,7 +41,14 @@ final class RemoteSessionController: ObservableObject {
 
     private var displayState = SessionDisplayState<RDPDecodedFramePresentation>()
     weak var videoView: RemoteDesktopVideoUIView?
-    weak var inputView: RemoteSessionInputUIView?
+    weak var inputView: RemoteSessionInputUIView? {
+        willSet {
+            if let inputView, inputView !== newValue {
+                releaseAllInputs(reason: .focusLost)
+                inputView.detachMouseInputs()
+            }
+        }
+    }
 
     private let profileStore = ConnectionProfileStore()
     private let passwordStore = KeychainPasswordStore()
@@ -143,6 +150,7 @@ final class RemoteSessionController: ObservableObject {
     func updateKeyRemap(_ updated: KeyRemapConfiguration) {
         keyRemap = updated
         remapStore.save(updated)
+        if updated != arbiter.configuration { inputView?.resetPointerButtons() }
         let output = arbiter.updateConfiguration(updated)
         dispatchArbiterOutput(output)
     }
@@ -340,6 +348,8 @@ final class RemoteSessionController: ObservableObject {
         releaseAllInputs(reason: .sessionEnded)
         resizeDebounceTask?.cancel()
         resizeDebounceTask = nil
+        // A new desktop has no known cursor location yet.
+        arbiter.inputState = RDPInputStateTracker()
         activeSession?.cancel()
         activeSession = nil
         inputSession = nil
@@ -454,16 +464,19 @@ final class RemoteSessionController: ObservableObject {
             || certificatePrompt != nil
     }
 
-    private var acceptsRemoteInput: Bool {
+    var acceptsRemoteInput: Bool {
         displayState.isActive && phase == .connected && inputSession != nil && !isModalOverlayOpen
     }
 
     func syncInputGate() {
-        let output = arbiter.setGate(open: acceptsRemoteInput)
+        let open = acceptsRemoteInput
+        if !open, arbiter.isGateOpen { inputView?.resetPointerButtons() }
+        let output = arbiter.setGate(open: open)
         dispatchArbiterOutput(output)
     }
 
     func releaseAllInputs(reason: InputReleaseReason) {
+        inputView?.resetPointerButtons()
         let output = arbiter.releaseAll(reason: reason)
         scrollAccumulator = RDPScrollWheelAccumulator()
         dispatchArbiterOutput(output)
@@ -482,6 +495,7 @@ final class RemoteSessionController: ObservableObject {
     }
 
     func handleKeyboardDisconnected(source: HardwareKeyboardSource) {
+        inputView?.resetPointerButtons()
         let output = arbiter.sourceDisconnected(source)
         dispatchArbiterOutput(output)
     }
@@ -535,7 +549,13 @@ final class RemoteSessionController: ObservableObject {
         guard acceptsRemoteInput else {
             return
         }
-        if let event = arbiter.inputState.pointerButton(button, isDown: isDown, at: point) {
+        var fallback: RDPRemotePoint?
+        if isDown, point == nil, arbiter.inputState.lastPointerPoint == nil,
+           let viewport = videoView?.currentViewport {
+            let rect = viewport.contentRect
+            fallback = viewport.remotePoint(from: CGPoint(x: rect.midX, y: rect.midY))
+        }
+        if let event = arbiter.inputState.buttonTransition(button, isDown: isDown, at: point, fallback: fallback) {
             inputSession?.send(event)
         }
     }
