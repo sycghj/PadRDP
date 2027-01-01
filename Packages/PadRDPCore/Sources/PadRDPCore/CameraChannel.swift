@@ -40,9 +40,14 @@ public struct CameraEnumerator: Sendable {
     }
 }
 
-/// [MS-RDPECAM] §§2.2.3, 3.1.1, 3.2.5. One color capture stream. Each
-/// returned Data is a complete message; only the DVC transport fragments it.
+/// [MS-RDPECAM] §§1.3, 3.1.1, 3.2.5. One device and stream, not one per
+/// DVC: Windows can activate on one channel, probe or pull frames on another.
 public struct CameraDeviceChannel: Sendable {
+    public struct Reply: Sendable, Equatable {
+        public let channelID: UInt32
+        public let data: Data
+    }
+
     public struct Format: Sendable, Equatable {
         public let width: Int
         public let height: Int
@@ -63,20 +68,33 @@ public struct CameraDeviceChannel: Sendable {
         case setNotFound = 9
     }
 
-    private enum Phase { case idle, starting, streaming }
+    private enum Phase: Equatable { case idle, starting(UInt32), streaming }
     private static let formats = [Format(width: 1280, height: 720, fps: 30), Format(width: 640, height: 480, fps: 30)]
     private let version: UInt8
-    private var activations = 0
+    private var activations: [UInt32: Int] = [:]
     private var phase = Phase.idle
     private var current = formats[0]
-    public private(set) var pendingSamples = 0
-    public var isStarting: Bool { phase == .starting }
+    private var captureAllowed = true
+    private var sampleChannels: [UInt32] = []
+    public var pendingSamples: Int { sampleChannels.count }
+    public var nextSampleChannel: UInt32? { sampleChannels.first }
+    public var isStarting: Bool {
+        if case .starting = phase { return true }
+        return false
+    }
     public var stream: Format? { phase == .idle ? nil : current }
 
     fileprivate init(version: UInt8) { self.version = version }
 
-    public mutating func receive(_ message: Data) -> [Data] {
-        guard message.count >= 2, message.first == version else { return [error(.invalidMessage)] }
+    // Single-DVC convenience API. Multi-DVC callers must use routed replies throughout.
+    public mutating func receive(_ message: Data) -> [Data] { receive(message, on: 0).map(\.data) }
+    public mutating func captureStarted(_ succeeded: Bool) -> [Data] { startReplies(succeeded).map(\.data) }
+    public mutating func sample(_ annexB: Data) -> Data? { sampleReply(annexB)?.data }
+    public mutating func stop() -> [Data] { stopReplies().map(\.data) }
+
+    public mutating func receive(_ message: Data, on channelID: UInt32) -> [Reply] {
+        func reply(_ data: Data) -> [Reply] { [Reply(channelID: channelID, data: data)] }
+        guard message.count >= 2, message.first == version else { return reply(error(.invalidMessage)) }
         let id = message[message.startIndex + 1]
         let body = message.dropFirst(2)
         let expected: Int
@@ -87,72 +105,96 @@ public struct CameraDeviceChannel: Sendable {
         case 20 where version == 2: expected = 0
         case 22 where version == 2: expected = 2
         case 24 where version == 2: expected = 7
-        default: return [error(.invalidMessage)]
+        default: return reply(error(.invalidMessage))
         }
-        guard body.count == expected else { return [error(.invalidMessage)] }
+        guard body.count == expected else { return reply(error(.invalidMessage)) }
         let index = body.first ?? 0
         if id == 17 { // SampleRequest is the only request with its own error PDU.
-            guard activations > 0 else { return [sampleError(index, .notInitialized)] }
-            guard index == 0 else { return [sampleError(index, .invalidStream)] }
-            guard phase == .streaming, pendingSamples < 8 else { return [sampleError(index, .invalidRequest)] }
-            pendingSamples += 1
+            guard !activations.isEmpty else { return reply(sampleError(index, .notInitialized)) }
+            guard index == 0 else { return reply(sampleError(index, .invalidStream)) }
+            guard captureAllowed else { return reply(sampleError(index, .unexpected)) }
+            guard phase == .streaming, pendingSamples < 8 else { return reply(sampleError(index, .invalidRequest)) }
+            sampleChannels.append(channelID)
             return []
         }
-        guard activations > 0 || id == 7 else { return [error(.notInitialized)] }
-        if (id == 11 || id == 13 || id == 15) && index != 0 { return [error(.invalidStream)] }
+        guard !activations.isEmpty || id == 7 else { return reply(error(.notInitialized)) }
+        if (id == 11 || id == 13 || id == 15) && index != 0 { return reply(error(.invalidStream)) }
         switch id {
         case 7: // Activation is reference counted, and does not start the camera.
-            activations += 1
-            return [success]
+            activations[channelID, default: 0] += 1
+            return reply(success)
         case 8:
-            activations -= 1
-            return activations == 0 ? stop() + [success] : [success]
+            // Deactivate can arrive on a different DVC. Prefer the caller's own reference.
+            guard let owner = activations[channelID] != nil ? channelID : activations.keys.min()
+            else { return reply(error(.notInitialized)) }
+            if activations[owner] == 1 { activations[owner] = nil }
+            else { activations[owner]? -= 1 }
+            return activations.isEmpty ? stopReplies() + reply(success) : reply(success)
         case 9:
-            return [Data([version, 10, 1, 0, 1, 1, 0])] // Color, Capture, Selected, exclusive
+            return reply(Data([version, 10, 1, 0, 1, 1, 0])) // Color, Capture, Selected, exclusive
         case 11:
             var list = Data([version, 12])
             for format in Self.formats { list.append(format.descriptionBytes) }
-            return [list]
+            return reply(list)
         case 13:
-            return [Data([version, 14]) + current.descriptionBytes]
+            return reply(Data([version, 14]) + current.descriptionBytes)
         case 15:
             guard let format = Self.formats.first(where: { $0.descriptionBytes == body.dropFirst() })
-            else { return [error(.invalidMedia)] }
-            guard phase != .starting else { return [error(.invalidRequest)] }
-            if phase == .streaming && current == format { return [success] }
-            let replies = stop()
+            else { return reply(error(.invalidMedia)) }
+            guard captureAllowed else { return reply(error(.unexpected)) }
+            guard !isStarting else { return reply(error(.invalidRequest)) }
+            if phase == .streaming && current == format { return reply(success) }
+            let replies = stopReplies()
             current = format
-            phase = .starting // Defer success until AVFoundation and the encoder are ready.
+            phase = .starting(channelID) // Defer success until AVFoundation and the encoder are ready.
             return replies
         case 16:
-            return stop() + [success]
+            return stopReplies() + reply(success)
         case 20:
-            return [Data([version, 21])] // No remotely writable lens or processing controls.
+            return reply(Data([version, 21])) // No remotely writable lens or processing controls.
         default:
-            return [error(.setNotFound)]
+            return reply(error(.setNotFound))
         }
     }
 
-    public mutating func captureStarted(_ succeeded: Bool) -> [Data] {
-        guard phase == .starting else { return [] }
+    public mutating func startReplies(_ succeeded: Bool) -> [Reply] {
+        guard case let .starting(channelID) = phase else { return [] }
         phase = succeeded ? .streaming : .idle
-        return [succeeded ? success : error(.unexpected)]
+        return [Reply(channelID: channelID, data: succeeded ? success : error(.unexpected))]
     }
 
-    /// Never send unsolicited pictures. No timestamp, length or padding precedes the sample.
-    public mutating func sample(_ annexB: Data) -> Data? {
-        guard pendingSamples > 0 else { return nil }
-        pendingSamples -= 1
-        guard !annexB.isEmpty else { return sampleError(0, .unexpected) }
-        return Data([version, 18, 0]) + annexB
+    /// Never send unsolicited pictures. Preserve request order even across DVCs.
+    public mutating func sampleReply(_ annexB: Data) -> Reply? {
+        guard !sampleChannels.isEmpty else { return nil }
+        let data = annexB.isEmpty ? sampleError(0, .unexpected) : Data([version, 18, 0]) + annexB
+        return Reply(channelID: sampleChannels.removeFirst(), data: data)
     }
 
-    /// Settle outstanding requests before Stop/Deactivate or local device removal.
-    public mutating func stop() -> [Data] {
-        var replies = captureStarted(false)
-        replies += Array(repeating: sampleError(0, .unexpected), count: pendingSamples)
-        pendingSamples = 0
+    /// Releasing a short-lived discovery channel must not tear down another caller's stream.
+    public mutating func closed(_ channelID: UInt32) -> [Reply] {
+        activations[channelID] = nil
+        sampleChannels.removeAll { $0 == channelID }
+        if phase == .starting(channelID) { phase = .idle }
+        return activations.isEmpty ? stopReplies() : []
+    }
+
+    /// Focus is a capture gate, not a plug/unplug event. Fail outstanding pulls
+    /// immediately but retain an established stream for a fresh pull on resume.
+    public mutating func setCaptureAllowed(_ allowed: Bool) -> [Reply] {
+        captureAllowed = allowed
+        return allowed ? [] : cancelRequests()
+    }
+
+    public mutating func stopReplies() -> [Reply] {
+        let replies = cancelRequests()
         phase = .idle
+        return replies
+    }
+
+    private mutating func cancelRequests() -> [Reply] {
+        var replies = startReplies(false)
+        for channel in sampleChannels { replies.append(Reply(channelID: channel, data: sampleError(0, .unexpected))) }
+        sampleChannels.removeAll()
         return replies
     }
 

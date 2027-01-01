@@ -10,7 +10,7 @@ import RDPKit
 @MainActor
 final class SessionCamera: ObservableObject {
     enum Status: Equatable {
-        case disabled, waiting, unsupported, authorizing, denied, paused, off, ready, starting, streaming, failed
+        case disabled, waiting, unsupported, authorizing, denied, paused, off, ready, starting, awaitingFrame, streaming, failed
 
         var title: String {
             switch self {
@@ -23,7 +23,8 @@ final class SessionCamera: ObservableObject {
             case .off: "摄像头已关闭 · 点按开启"
             case .ready: "摄像头就绪 · 点按关闭"
             case .starting: "摄像头启动中 · 点按关闭"
-            case .streaming: "视频中 · 点按关闭"
+            case .awaitingFrame: "相机已启动 · 等待首帧"
+            case .streaming: "视频发送中 · 点按关闭"
             case .failed: "相机被占用或异常 · 点按重试"
             }
         }
@@ -31,7 +32,7 @@ final class SessionCamera: ObservableObject {
 
     @Published private(set) var status = Status.disabled
     @Published private(set) var front = true
-    var capturing: Bool { status == .starting || status == .streaming }
+    var capturing: Bool { capture != nil }
     private var enabled = false
     private var foreground = false
     private var off = false
@@ -39,7 +40,8 @@ final class SessionCamera: ObservableObject {
     private var permission: Task<Void, Never>?
     private var enumeration: RDPDynamicChannelSession?
     private var enumerator = CameraEnumerator()
-    private var channel: RDPDynamicChannelSession?
+    // The device name identifies a listener, not a singleton connection.
+    private var channels: [UInt32: RDPDynamicChannelSession] = [:]
     private var device: CameraDeviceChannel?
     private var capture: CameraCapture?
     private var pictureRequested = false
@@ -93,13 +95,11 @@ final class SessionCamera: ObservableObject {
             enumeration = session
             if !session.send(CameraEnumerator.selectVersion) { closed(session) }
         case CameraEnumerator.deviceChannelName:
-            guard let device = enumerator.makeDevice(), enumeration?.isEnded == false else {
+            guard device != nil, enumeration?.isEnded == false else {
                 session.close()
                 return
             }
-            resetDevice()
-            channel = session
-            self.device = device
+            channels[session.channelID] = session
         default: return
         }
         reconcile()
@@ -112,12 +112,13 @@ final class SessionCamera: ObservableObject {
             reconcile()
             return
         }
-        guard session === channel, enumeration?.isEnded == false, var device else { return }
+        guard channels[session.channelID] === session, enumeration?.isEnded == false, var device else { return }
         let previous = device.stream
-        let replies = device.receive(data)
+        let replies = device.receive(data, on: session.channelID)
         self.device = device
         if previous != device.stream { stopCapture() }
-        guard send(replies) else { return }
+        send(replies)
+        guard foreground, !failed, !off else { return }
         if device.isStarting, capture == nil, let format = device.stream {
             startCapture(format)
         } else if device.stream == nil {
@@ -128,18 +129,33 @@ final class SessionCamera: ObservableObject {
     }
 
     func closed(_ session: RDPDynamicChannelSession) {
-        if session === enumeration { resetEnumeration() }
-        else if session === channel { resetDevice() }
-        else { return }
+        if session === enumeration {
+            resetEnumeration()
+        } else {
+            guard channels[session.channelID] === session else { return }
+            channels[session.channelID] = nil
+            let droppedPicture = pictureRequested && device?.nextSampleChannel == session.channelID
+            let replies = device?.closed(session.channelID) ?? []
+            send(replies)
+            if device?.stream == nil || droppedPicture { stopCapture() }
+        }
         reconcile()
+        requestNext()
     }
 
     private func reconcile() {
         guard enabled else { return }
         if enumeration?.isEnded == true { resetEnumeration() }
         if off { withdraw(.off); return }
-        if !foreground { withdraw(.paused); return }
-        if failed { withdraw(.failed); return }
+        if !foreground || failed {
+            // Resigning focus (including system overlays) is not a PnP removal.
+            // Stop the lens immediately and keep answering discovery on every DVC.
+            stopCapture()
+            let replies = device?.setCaptureAllowed(false) ?? []
+            send(replies)
+            status = failed ? .failed : .paused
+            return
+        }
         guard enumerator.version != nil else {
             status = enumerator.unsupported ? .unsupported : .waiting
             return
@@ -164,27 +180,32 @@ final class SessionCamera: ObservableObject {
         case .authorized: break
         default: withdraw(.denied); return
         }
-        if let add = enumerator.setAvailable(true), enumeration?.send(add) != true {
-            resetEnumeration()
-            status = .waiting
-            return
+        if let add = enumerator.setAvailable(true) {
+            guard enumeration?.send(add) == true else {
+                resetEnumeration()
+                status = .waiting
+                return
+            }
+            device = enumerator.makeDevice()
         }
+        _ = device?.setCaptureAllowed(true)
         if capture == nil { status = .ready }
     }
 
-    /// Hot-unplug rather than freeze the last frame or keep the LED on. On
-    /// return, Windows may require the remote app to reopen the device.
+    /// Only explicit opt-out or revoked authorization withdraws the device.
     private func withdraw(_ next: Status) {
-        if let replies = device?.stop() { _ = send(replies) }
+        if let replies = device?.stopReplies() { send(replies) }
         if let remove = enumerator.setAvailable(false) { enumeration?.send(remove) }
         resetDevice()
         status = next
     }
 
     private func startCapture(_ format: CameraDeviceChannel.Format) {
-        guard foreground, !off, !failed, enumerator.announced, let channel,
-              !channel.isEnded, let enumeration, !enumeration.isEnded else { return }
-        let run = CameraCapture(writable: { channel.isWritable && !enumeration.isEnded }) { [weak self] run, event in
+        guard foreground, !off, !failed, enumerator.announced, !channels.isEmpty,
+              let enumeration, !enumeration.isEnded else { return }
+        // isWritable reports backpressure on the shared transport. A probe DVC
+        // may close long before the first SampleRequest on another channel.
+        let run = CameraCapture(writable: { enumeration.isWritable }) { [weak self] run, event in
             self?.handle(event, from: run)
         }
         capture = run
@@ -198,7 +219,7 @@ final class SessionCamera: ObservableObject {
                 try? await Task.sleep(for: .seconds(1))
                 guard !Task.isCancelled, let self, let run, self.capture === run else { return }
                 guard self.lastProgress.duration(to: .now) >= .seconds(4) else { continue }
-                if self.device?.pendingSamples == 0 && self.status == .streaming {
+                if self.device?.pendingSamples == 0 && self.status != .starting {
                     self.stopCapture()
                     self.status = .ready
                 } else {
@@ -210,20 +231,27 @@ final class SessionCamera: ObservableObject {
     }
 
     private func handle(_ event: CameraCapture.Event, from run: CameraCapture) {
-        guard run === capture, foreground, !off, let channel, !channel.isEnded,
+        guard run === capture, foreground, !off, !channels.isEmpty,
               enumeration?.isEnded == false, device != nil else { return }
         lastProgress = .now
         switch event {
         case .started:
-            let replies = device?.captureStarted(true) ?? []
-            guard send(replies) else { return }
-            status = .streaming
+            let replies = device?.startReplies(true) ?? []
+            send(replies)
+            status = .awaitingFrame
         case let .picture(bytes):
             pictureRequested = false
-            guard let packet = device?.sample(bytes), send([packet]) else { return }
+            guard let packet = device?.sampleReply(bytes) else { return }
+            if channels[packet.channelID]?.send(packet.data) == true {
+                if status != .streaming { status = .streaming }
+            } else {
+                // A dropped reference picture requires a fresh encoder/IDR on the next pull.
+                stopCapture()
+                status = .ready
+            }
         case .failed:
             failed = true
-            withdraw(.failed)
+            reconcile()
             return
         }
         requestNext()
@@ -232,22 +260,18 @@ final class SessionCamera: ObservableObject {
     private func requestNext() {
         guard let device, let format = device.stream, device.pendingSamples > 0, !pictureRequested else { return }
         if capture == nil { startCapture(format); return }
-        guard status == .streaming else { return }
+        guard status == .awaitingFrame || status == .streaming else { return }
         pictureRequested = true
         lastProgress = .now
         capture?.requestPicture()
     }
 
-    private func send(_ replies: [Data]) -> Bool {
-        guard let channel else { return false }
+    private func send(_ replies: [CameraDeviceChannel.Reply]) {
         for reply in replies {
-            guard channel.send(reply) else {
-                resetDevice()
-                status = .ready
-                return false
-            }
+            // A peer close can race delivery. Its ordered close callback will
+            // release only that DVC; keep draining replies for other callers.
+            channels[reply.channelID]?.send(reply.data)
         }
-        return true
     }
 
     private func stopCapture() {
@@ -260,8 +284,8 @@ final class SessionCamera: ObservableObject {
 
     private func resetDevice() {
         stopCapture()
-        channel?.close()
-        channel = nil
+        for channel in channels.values { channel.close() }
+        channels.removeAll()
         device = nil
     }
 

@@ -157,6 +157,91 @@ struct CameraChannelTests {
         #expect(camera.stream == nil)
     }
 
+    @Test("Overlapping Windows DVCs share activation and stream; replies follow the requesting DVC")
+    func overlappingChannels() throws {
+        var camera = try device()
+        let control: UInt32 = 2, stream: UInt32 = 300, probe: UInt32 = 70_000
+        let activation = camera.receive(Data([2, 7]), on: control)
+        #expect(activation.first?.channelID == control)
+        #expect(activation.first?.data == ok)
+        let discovery = camera.receive(Data([2, 9]), on: probe)
+        #expect(discovery.first?.channelID == probe)
+        #expect(discovery.first?.data == Data([2, 10, 1, 0, 1, 1, 0]))
+        #expect(camera.receive(Data([2, 15, 0]) + vga, on: stream).isEmpty)
+        #expect(camera.closed(probe).isEmpty)
+        let started = camera.startReplies(true)
+        #expect(started.first?.channelID == stream)
+        #expect(started.first?.data == ok)
+        #expect(camera.receive(Data([2, 13, 0]), on: control).first?.data == Data([2, 14]) + vga)
+        #expect(camera.receive(sampleRequest, on: control).isEmpty)
+        #expect(camera.receive(sampleRequest, on: stream).isEmpty)
+        let first = camera.sampleReply(Data([42]))
+        #expect(first?.channelID == control)
+        #expect(first?.data == Data([2, 18, 0, 42]))
+        let stop = camera.receive(Data([2, 16]), on: control)
+        #expect(stop.map(\.channelID) == [stream, control])
+        #expect(stop.map(\.data) == [sampleFailed, ok])
+    }
+
+    @Test("Closing a probe drops only its own references and requests; IDs can be reused")
+    func channelClosure() throws {
+        var camera = try device()
+        for id: UInt32 in [1, 1, 2] { _ = camera.receive(Data([2, 7]), on: id) }
+        _ = camera.receive(Data([2, 15, 0]) + hd, on: 1)
+        _ = camera.startReplies(true)
+        for id: UInt32 in [2, 3, 2] { _ = camera.receive(sampleRequest, on: id) }
+        #expect(camera.closed(2).isEmpty)
+        #expect(camera.stream != nil)
+        #expect(camera.pendingSamples == 1)
+        #expect(camera.sampleReply(Data([1]))?.channelID == 3)
+        #expect(camera.sampleReply(Data([2])) == nil)
+        #expect(camera.receive(Data([2, 8]), on: 3).first?.data == ok)
+        #expect(camera.stream != nil)
+        _ = camera.receive(sampleRequest, on: 2)
+        let last = camera.closed(1)
+        #expect(last.first?.channelID == 2)
+        #expect(last.first?.data == sampleFailed)
+        #expect(camera.stream == nil)
+        #expect(camera.receive(Data([2, 9]), on: 2).first?.data == inactive)
+    }
+
+    @Test("Closing the pending START caller cancels the open without replying on a reused ID")
+    func abandonedStart() throws {
+        var camera = try device()
+        _ = camera.receive(Data([2, 7]), on: 1)
+        _ = camera.receive(Data([2, 15, 0]) + hd, on: 2)
+        #expect(camera.closed(2).isEmpty)
+        #expect(camera.startReplies(true).isEmpty)
+        #expect(camera.stream == nil)
+        _ = camera.receive(Data([2, 15, 0]) + hd, on: 2)
+        let abort = camera.receive(Data([2, 8]), on: 1)
+        #expect(abort.map(\.channelID) == [2, 1])
+        #expect(abort.map(\.data) == [Data([2, 2, 1, 0, 0, 0]), ok])
+    }
+
+    @Test("Loss of focus pauses video but keeps metadata and stream usable without hotplug")
+    func pause() throws {
+        var camera = try streaming()
+        _ = camera.receive(sampleRequest, on: 3)
+        let paused = camera.setCaptureAllowed(false)
+        #expect(paused.first?.channelID == 3)
+        #expect(paused.first?.data == sampleFailed)
+        #expect(camera.setCaptureAllowed(false).isEmpty)
+        #expect(camera.sampleReply(Data([42])) == nil)
+        #expect(camera.receive(Data([2, 13, 0]), on: 2).first?.data == Data([2, 14]) + hd)
+        #expect(camera.receive(sampleRequest, on: 2).first?.data == sampleFailed)
+        #expect(camera.receive(Data([2, 15, 0]) + vga, on: 2).first?.data == Data([2, 2, 1, 0, 0, 0]))
+        #expect(camera.pendingSamples == 0)
+        #expect(camera.setCaptureAllowed(true).isEmpty)
+        #expect(camera.stream?.width == 1280)
+        #expect(camera.receive(sampleRequest, on: 2).isEmpty)
+        #expect(camera.sampleReply(Data([1]))?.channelID == 2)
+        _ = camera.receive(Data([2, 15, 0]) + vga, on: 4)
+        #expect(camera.setCaptureAllowed(false).first?.channelID == 4)
+        #expect(camera.startReplies(true).isEmpty)
+        #expect(camera.stream == nil)
+    }
+
     @Test("AVCC to Annex B inserts parameter sets on IDR only; rejects broken NAL lengths")
     func conversion() throws {
         let sets = [Data([0x67, 42]), Data([0x68, 43])]
