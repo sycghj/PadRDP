@@ -81,6 +81,11 @@ public struct ConnectionProfile: Codable, Equatable, Identifiable, Sendable {
     // Optional storage lets Codable read v1 profiles without losing their IDs/Keychain links.
     private var microphoneEnabled: Bool?
     private var cameraEnabled: Bool?
+    private var preferredCameraCodec: CameraCodec?
+    public var cameraCodec: CameraCodec {
+        get { preferredCameraCodec ?? .mjpeg }
+        set { preferredCameraCodec = newValue == .mjpeg ? nil : newValue }
+    }
     public var cameraRedirectionEnabled: Bool {
         get { cameraEnabled == true }
         set { cameraEnabled = newValue ? true : nil }

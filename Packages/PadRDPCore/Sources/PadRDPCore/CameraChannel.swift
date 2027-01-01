@@ -1,5 +1,11 @@
 import Foundation
 
+/// [MS-RDPECAM] §2.2.3.8.1. Both compressed formats require server-side decoding.
+public enum CameraCodec: UInt8, Codable, Sendable {
+    case h264 = 1
+    case mjpeg = 2
+}
+
 /// [MS-RDPECAM] §§2.1–2.2.2. Both DVC listeners are installed before connecting.
 /// Windows opens the second one by name after DeviceAdded. A single logical
 /// device keeps lens selection local and avoids exposing hardware identifiers.
@@ -34,9 +40,9 @@ public struct CameraEnumerator: Sendable {
         return packet
     }
 
-    public func makeDevice() -> CameraDeviceChannel? {
+    public func makeDevice(codec: CameraCodec = .mjpeg) -> CameraDeviceChannel? {
         guard announced, let version else { return nil }
-        return CameraDeviceChannel(version: version)
+        return CameraDeviceChannel(version: version, codec: codec)
     }
 }
 
@@ -49,12 +55,13 @@ public struct CameraDeviceChannel: Sendable {
     }
 
     public struct Format: Sendable, Equatable {
+        public let codec: CameraCodec
         public let width: Int
         public let height: Int
         public let fps: Int
 
         fileprivate var descriptionBytes: Data {
-            var bytes = Data([1]) // H.264 Annex B
+            var bytes = Data([codec.rawValue])
             for field in [width, height, fps, 1, 1, 1] {
                 withUnsafeBytes(of: UInt32(field).littleEndian) { bytes.append(contentsOf: $0) }
             }
@@ -69,11 +76,11 @@ public struct CameraDeviceChannel: Sendable {
     }
 
     private enum Phase: Equatable { case idle, starting(UInt32), streaming }
-    private static let formats = [Format(width: 1280, height: 720, fps: 30), Format(width: 640, height: 480, fps: 30)]
+    private let formats: [Format]
     private let version: UInt8
     private var activations: [UInt32: Int] = [:]
     private var phase = Phase.idle
-    private var current = formats[0]
+    private var current: Format
     private var captureAllowed = true
     private var sampleChannels: [UInt32] = []
     public var pendingSamples: Int { sampleChannels.count }
@@ -83,13 +90,22 @@ public struct CameraDeviceChannel: Sendable {
         return false
     }
     public var stream: Format? { phase == .idle ? nil : current }
+    /// An open stream may be idle. Only an unanswered START or pull needs a new lens.
+    public var needsCapture: Bool { captureAllowed && (isStarting || pendingSamples > 0) }
 
-    fileprivate init(version: UInt8) { self.version = version }
+    fileprivate init(version: UInt8, codec: CameraCodec) {
+        self.version = version
+        // Offer a single codec per device. Windows may otherwise choose H.264
+        // even when its decoder buffers more pictures than the initial pulls.
+        let hd = Format(codec: codec, width: 1280, height: 720, fps: 30)
+        formats = [hd, Format(codec: codec, width: 640, height: 480, fps: 30)]
+        current = hd
+    }
 
     // Single-DVC convenience API. Multi-DVC callers must use routed replies throughout.
     public mutating func receive(_ message: Data) -> [Data] { receive(message, on: 0).map(\.data) }
     public mutating func captureStarted(_ succeeded: Bool) -> [Data] { startReplies(succeeded).map(\.data) }
-    public mutating func sample(_ annexB: Data) -> Data? { sampleReply(annexB)?.data }
+    public mutating func sample(_ picture: Data) -> Data? { sampleReply(picture)?.data }
     public mutating func stop() -> [Data] { stopReplies().map(\.data) }
 
     public mutating func receive(_ message: Data, on channelID: UInt32) -> [Reply] {
@@ -134,12 +150,12 @@ public struct CameraDeviceChannel: Sendable {
             return reply(Data([version, 10, 1, 0, 1, 1, 0])) // Color, Capture, Selected, exclusive
         case 11:
             var list = Data([version, 12])
-            for format in Self.formats { list.append(format.descriptionBytes) }
+            for format in formats { list.append(format.descriptionBytes) }
             return reply(list)
         case 13:
             return reply(Data([version, 14]) + current.descriptionBytes)
         case 15:
-            guard let format = Self.formats.first(where: { $0.descriptionBytes == body.dropFirst() })
+            guard let format = formats.first(where: { $0.descriptionBytes == body.dropFirst() })
             else { return reply(error(.invalidMedia)) }
             guard captureAllowed else { return reply(error(.unexpected)) }
             guard !isStarting else { return reply(error(.invalidRequest)) }
@@ -164,9 +180,9 @@ public struct CameraDeviceChannel: Sendable {
     }
 
     /// Never send unsolicited pictures. Preserve request order even across DVCs.
-    public mutating func sampleReply(_ annexB: Data) -> Reply? {
+    public mutating func sampleReply(_ picture: Data) -> Reply? {
         guard !sampleChannels.isEmpty else { return nil }
-        let data = annexB.isEmpty ? sampleError(0, .unexpected) : Data([version, 18, 0]) + annexB
+        let data = picture.isEmpty ? sampleError(0, .unexpected) : Data([version, 18, 0]) + picture
         return Reply(channelID: sampleChannels.removeFirst(), data: data)
     }
 

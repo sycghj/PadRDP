@@ -16,17 +16,18 @@ struct CameraChannelTests {
     private let vga = Data([1, 0x80, 2, 0, 0, 0xe0, 1, 0, 0, 30, 0, 0, 0,
                             1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1])
 
-    private func device(version: UInt8 = 2) throws -> CameraDeviceChannel {
+    private func device(version: UInt8 = 2, codec: CameraCodec = .h264) throws -> CameraDeviceChannel {
         var enumeration = CameraEnumerator()
         enumeration.receive(Data([version, 4]))
         _ = enumeration.setAvailable(true)
-        return try #require(enumeration.makeDevice())
+        return try #require(enumeration.makeDevice(codec: codec))
     }
 
-    private func streaming() throws -> CameraDeviceChannel {
-        var camera = try device()
+    private func streaming(codec: CameraCodec = .h264) throws -> CameraDeviceChannel {
+        var camera = try device(codec: codec)
         #expect(camera.receive(Data([2, 7])) == [ok])
-        #expect(camera.receive(Data([2, 15, 0]) + hd).isEmpty)
+        let media = Data([codec.rawValue]) + hd.dropFirst()
+        #expect(camera.receive(Data([2, 15, 0]) + media).isEmpty)
         #expect(camera.isStarting)
         #expect(camera.captureStarted(true) == [ok])
         return camera
@@ -62,6 +63,53 @@ struct CameraChannelTests {
         enumeration.receive(Data([2, 4]))
         #expect(enumeration.unsupported)
         #expect(enumeration.setAvailable(true) == nil)
+    }
+
+    @Test("Default MJPG negotiation and one response per pull across Windows' initial six requests", arguments: [UInt8(1), 2])
+    func firstPictures(version: UInt8) throws {
+        var enumeration = CameraEnumerator()
+        enumeration.receive(Data([version, 4]))
+        _ = enumeration.setAvailable(true)
+        var camera = try #require(enumeration.makeDevice())
+        let mjpgHD = Data([2]) + hd.dropFirst()
+        let mjpgVGA = Data([2]) + vga.dropFirst()
+        let success = Data([version, 1])
+        #expect(camera.receive(Data([version, 7]), on: 1).first?.data == success)
+        #expect(camera.receive(Data([version, 11, 0])) == [Data([version, 12]) + mjpgHD + mjpgVGA])
+        #expect(camera.receive(Data([version, 13, 0])) == [Data([version, 14]) + mjpgHD])
+        #expect(camera.receive(Data([version, 15, 0]) + hd) == [Data([version, 2, 6, 0, 0, 0])])
+        #expect(!camera.needsCapture)
+        #expect(camera.receive(Data([version, 15, 0]) + mjpgHD, on: 2).isEmpty)
+        #expect(camera.needsCapture)
+        #expect(camera.stream?.codec == .mjpeg)
+        #expect(camera.startReplies(true).first?.channelID == 2)
+        #expect(!camera.needsCapture)
+        let pulls: [UInt32] = [3, 4, 3, 4, 3, 4]
+        for channel in pulls {
+            #expect(camera.receive(Data([version, 17, 0]), on: channel).isEmpty)
+            #expect(camera.needsCapture)
+        }
+        for (i, channel) in pulls.enumerated() {
+            // Sentinel payload verifies the exact boundary, without a timestamp or length prefix.
+            let bytes = Data([0xff, 0xd8, UInt8(i), 0xff, 0xd9])
+            let result = camera.sampleReply(bytes)
+            let reply = try #require(result)
+            #expect(reply.channelID == channel)
+            #expect(reply.data == Data([version, 18, 0]) + bytes)
+            #expect(camera.needsCapture == (i < pulls.count - 1))
+        }
+        #expect(camera.sampleReply(Data([42])) == nil)
+        #expect(camera.receive(Data([version, 17, 0]), on: 5).isEmpty)
+        #expect(camera.needsCapture)
+        #expect(camera.closed(5).isEmpty)
+        #expect(!camera.needsCapture)
+        #expect(camera.stream?.codec == .mjpeg)
+        #expect(camera.receive(Data([version, 16])) == [success])
+        #expect(camera.receive(Data([version, 15, 0]) + mjpgVGA).isEmpty)
+        #expect(camera.stream?.width == 640)
+        #expect(camera.stream?.codec == .mjpeg)
+        _ = camera.setCaptureAllowed(false)
+        #expect(!camera.needsCapture)
     }
 
     @Test("Activation is reference counted; enumeration and property discovery never acquire a lens")
@@ -260,16 +308,20 @@ struct CameraChannelTests {
         #expect(CameraH264.annexB(idr, lengthBytes: 3, parameterSets: sets) == nil)
     }
 
-    @Test("RDPKit DATA_FIRST reassembles a camera keyframe larger than UInt16.max")
-    func fragmentation() throws {
-        var camera = try streaming()
+    @Test("RDPKit DATA_FIRST reassembles a camera picture larger than UInt16.max",
+          arguments: [CameraCodec.mjpeg, .h264])
+    func fragmentation(codec: CameraCodec) throws {
+        var camera = try streaming(codec: codec)
         _ = camera.receive(sampleRequest)
-        let sample = Data([0, 0, 0, 1, 0x65]) + Data(repeating: 42, count: 70_000)
+        let sample = switch codec {
+        case .h264: Data([0, 0, 0, 1, 0x65]) + Data(repeating: 42, count: 70_000)
+        case .mjpeg: Data([0xff, 0xd8]) + Data(repeating: 42, count: 70_000) + Data([0xff, 0xd9])
+        }
         let response = camera.sample(sample)
         let packet = try #require(response)
         let parts = RDPDynamicVirtualChannelDataPacketizer(channelID: 300, payload: packet).encodedPDUs()
         let first = try #require(try RDPDynamicVirtualChannelDataFirstPDU.parseIfPresent(from: parts[0]))
-        #expect(first.totalLength == 70_008)
+        #expect(first.totalLength == UInt32(3 + sample.count))
         #expect(first.channelID == 300)
         var restored = first.payload
         for part in parts.dropFirst() {

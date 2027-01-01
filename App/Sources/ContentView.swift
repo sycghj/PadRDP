@@ -170,6 +170,12 @@ private struct ConnectionLauncherView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Toggle("将 iPad 摄像头重定向到 Windows", isOn: $controller.draftProfile.cameraRedirectionEnabled)
+                    if controller.draftProfile.cameraRedirectionEnabled {
+                        Picker("摄像头编码", selection: $controller.draftProfile.cameraCodec) {
+                            Text("MJPEG（兼容优先）").tag(CameraCodec.mjpeg)
+                            Text("H.264（省带宽）").tag(CameraCodec.h264)
+                        }
+                    }
                     Text("默认关闭。开启后，远端应用可在 PadRDP 位于前台时使用前置摄像头。展开悬浮栏可切换镜头或临时关闭。返回前台后可能需要在 Windows 重新打开相机。")
                         .font(.caption)
                         .foregroundStyle(.secondary)

@@ -19,6 +19,12 @@ struct CameraConfigurationTests {
         profile.cameraRedirectionEnabled = true
         var saved = try JSONDecoder().decode(ConnectionProfile.self, from: encoder.encode(profile))
         #expect(saved.cameraRedirectionEnabled)
+        #expect(saved.cameraCodec == .mjpeg)
+        saved.cameraCodec = .h264
+        saved = try JSONDecoder().decode(ConnectionProfile.self, from: encoder.encode(saved))
+        #expect(saved.cameraCodec == .h264)
+        #expect(saved.cameraRedirectionEnabled)
+        saved.cameraCodec = .mjpeg
         saved.cameraRedirectionEnabled = false
         #expect(saved == old)
     }

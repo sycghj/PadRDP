@@ -214,7 +214,7 @@ final class RemoteSessionController: ObservableObject {
         }
         if draftProfile.cameraRedirectionEnabled {
             configuration.customDynamicChannels.formUnion(CameraEnumerator.channels)
-            camera.begin()
+            camera.begin(codec: draftProfile.cameraCodec)
         }
         // Retries past the first-launch iPadOS Local Network Privacy permission dialog.
         configuration.connectAttempts = 3

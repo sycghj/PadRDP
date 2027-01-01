@@ -68,9 +68,10 @@ struct FloatingSessionToolbar: View {
                 placement = placement.moved(by: value.translation, in: area, bar: size)
             }
         return HStack(spacing: 6) {
-            if camera.capturing {
+            if camera.status != .disabled {
                 HStack(spacing: 2) {
-                    Image(systemName: "video.fill").foregroundStyle(.green)
+                    Image(systemName: cameraIcon)
+                        .foregroundStyle(camera.capturing ? Color.green : Color.white)
                     if microphone.status == .recording {
                         Image(systemName: "mic.fill").foregroundStyle(.orange)
                     }
@@ -97,6 +98,11 @@ struct FloatingSessionToolbar: View {
         .accessibilityAction { toggle() }
     }
 
+    private var cameraIcon: String {
+        if camera.capturing { return "video.fill" }
+        return camera.status == .ready ? "video" : "video.slash"
+    }
+
     @ViewBuilder private var cameraControls: some View {
         if camera.status != .disabled {
             Button {
@@ -107,23 +113,20 @@ struct FloatingSessionToolbar: View {
                     controller.restoreHardwareFocus()
                 }
             } label: {
-                Label(camera.status.title, systemImage: camera.capturing ? "video.fill" :
-                    (camera.status == .ready ? "video" : "video.slash"))
+                Label(camera.status.title, systemImage: cameraIcon)
                     .font(.caption)
                     .foregroundStyle(camera.capturing ? Color.green : Color.white)
                     .padding(.horizontal, 9)
                     .frame(height: 44)
             }
-            if camera.capturing || camera.status == .ready || camera.status == .failed {
-                Button {
-                    camera.flip()
-                    controller.restoreHardwareFocus()
-                } label: {
-                    Label(camera.front ? "切到后置" : "切到前置", systemImage: "camera.rotate")
-                        .font(.caption)
-                        .padding(.horizontal, 8)
-                        .frame(height: 44)
-                }
+            Button {
+                camera.flip()
+                controller.restoreHardwareFocus()
+            } label: {
+                Label(camera.front ? "切到后置" : "切到前置", systemImage: "camera.rotate")
+                    .font(.caption)
+                    .padding(.horizontal, 8)
+                    .frame(height: 44)
             }
         }
     }

@@ -1,6 +1,7 @@
 import AVFoundation
 import Combine
 import Foundation
+import os
 import PadRDPCore
 import RDPKit
 
@@ -24,7 +25,7 @@ final class SessionCamera: ObservableObject {
             case .ready: "摄像头就绪 · 点按关闭"
             case .starting: "摄像头启动中 · 点按关闭"
             case .awaitingFrame: "相机已启动 · 等待首帧"
-            case .streaming: "视频发送中 · 点按关闭"
+            case .streaming: "视频帧已发送 · 点按关闭"
             case .failed: "相机被占用或异常 · 点按重试"
             }
         }
@@ -33,6 +34,9 @@ final class SessionCamera: ObservableObject {
     @Published private(set) var status = Status.disabled
     @Published private(set) var front = true
     var capturing: Bool { capture != nil }
+    private let logger = Logger(subsystem: "PadRDP", category: "Camera")
+    private var codec = CameraCodec.mjpeg
+    private var sentPictures = 0
     private var enabled = false
     private var foreground = false
     private var off = false
@@ -48,7 +52,8 @@ final class SessionCamera: ObservableObject {
     private var watchdog: Task<Void, Never>?
     private var lastProgress = ContinuousClock.now
 
-    func begin() {
+    func begin(codec: CameraCodec = .mjpeg) {
+        self.codec = codec
         enabled = true
         status = .waiting
     }
@@ -80,11 +85,12 @@ final class SessionCamera: ObservableObject {
     func flip() {
         guard enabled, foreground else { return }
         front.toggle()
+        // Selecting the next lens while idle or switched off is purely local.
+        guard capture != nil || failed else { return }
         failed = false
-        let wasCapturing = capture != nil
         stopCapture()
         reconcile()
-        if wasCapturing, let format = device?.stream { startCapture(format) }
+        requestNext()
     }
 
     func opened(_ session: RDPDynamicChannelSession) {
@@ -116,12 +122,17 @@ final class SessionCamera: ObservableObject {
         let previous = device.stream
         let replies = device.receive(data, on: session.channelID)
         self.device = device
+        // STOP can also drain pending samples on other DVCs before its own reply.
+        if let response = replies.last, response.channelID == session.channelID,
+           let id = response.data.dropFirst().first, id == 2 || id == 19 {
+            let request = data.dropFirst().first ?? 0
+            let code = response.data.suffix(4).first ?? 0
+            logger.error("Request \(request) on DVC \(session.channelID) returned error \(code)")
+        }
         if previous != device.stream { stopCapture() }
         send(replies)
         guard foreground, !failed, !off else { return }
-        if device.isStarting, capture == nil, let format = device.stream {
-            startCapture(format)
-        } else if device.stream == nil {
+        if device.stream == nil {
             status = .ready
         } else {
             requestNext()
@@ -186,7 +197,8 @@ final class SessionCamera: ObservableObject {
                 status = .waiting
                 return
             }
-            device = enumerator.makeDevice()
+            device = enumerator.makeDevice(codec: codec)
+            logger.notice("Announced camera v\(self.enumerator.version ?? 0), format \(self.codec.rawValue)")
         }
         _ = device?.setCaptureAllowed(true)
         if capture == nil { status = .ready }
@@ -209,11 +221,13 @@ final class SessionCamera: ObservableObject {
             self?.handle(event, from: run)
         }
         capture = run
+        sentPictures = 0
+        logger.notice("Starting capture \(format.width)x\(format.height), format \(format.codec.rawValue), front \(self.front)")
         status = .starting
         lastProgress = .now
         run.start(front: front, format: format)
         // Windows can keep a stream open without asking for any pictures.
-        // Release idle hardware; the next pull starts a new encoder with an IDR.
+        // Release idle hardware. The next pull starts a fresh encoder.
         watchdog = Task { @MainActor [weak self, weak run] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
@@ -243,13 +257,20 @@ final class SessionCamera: ObservableObject {
             pictureRequested = false
             guard let packet = device?.sampleReply(bytes) else { return }
             if channels[packet.channelID]?.send(packet.data) == true {
+                sentPictures += 1
+                // Distinguish a single startup burst (six pulls on Windows 11) from continued delivery.
+                if sentPictures == 1 || sentPictures == 7 {
+                    logger.notice("Queued picture \(self.sentPictures) on DVC \(packet.channelID), bytes \(bytes.count)")
+                }
                 if status != .streaming { status = .streaming }
             } else {
+                logger.error("Sample send rejected on DVC \(packet.channelID)")
                 // A dropped reference picture requires a fresh encoder/IDR on the next pull.
                 stopCapture()
                 status = .ready
             }
         case .failed:
+            logger.error("Capture failed, pending \(self.device?.pendingSamples ?? 0)")
             failed = true
             reconcile()
             return
@@ -258,9 +279,9 @@ final class SessionCamera: ObservableObject {
     }
 
     private func requestNext() {
-        guard let device, let format = device.stream, device.pendingSamples > 0, !pictureRequested else { return }
+        guard let device, let format = device.stream, device.needsCapture, !pictureRequested else { return }
         if capture == nil { startCapture(format); return }
-        guard status == .awaitingFrame || status == .streaming else { return }
+        guard device.pendingSamples > 0, status == .awaitingFrame || status == .streaming else { return }
         pictureRequested = true
         lastProgress = .now
         capture?.requestPicture()
@@ -275,6 +296,9 @@ final class SessionCamera: ObservableObject {
     }
 
     private func stopCapture() {
+        if capture != nil {
+            logger.notice("Stopping capture after \(self.sentPictures) queued pictures")
+        }
         capture?.stop()
         capture = nil
         pictureRequested = false

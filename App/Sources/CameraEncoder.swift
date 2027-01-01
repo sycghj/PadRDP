@@ -11,13 +11,18 @@ import VideoToolbox
 /// Owned and called only on CameraCapture's serial queue. The VideoToolbox
 /// callback copies its result before returning; no borrowed buffer escapes.
 final class CameraEncoder {
-    private let session: VTCompressionSession
+    // MJPG has no reference frames and doesn't need a VideoToolbox session.
+    private let session: VTCompressionSession?
     private let canvas: CGRect
     private let context = CIContext(options: [.cacheIntermediates: false])
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
 
     init?(format: CameraDeviceChannel.Format) {
         canvas = CGRect(x: 0, y: 0, width: format.width, height: format.height)
+        if format.codec == .mjpeg {
+            session = nil
+            return
+        }
         var encoder: VTCompressionSession?
         let attributes: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
@@ -48,14 +53,11 @@ final class CameraEncoder {
         session = encoder
     }
 
-    deinit { VTCompressionSessionInvalidate(session) }
+    deinit {
+        if let session { VTCompressionSessionInvalidate(session) }
+    }
 
     func encode(_ buffer: CVPixelBuffer, angle: CGFloat, time: CMTime) -> Data? {
-        var destination: CVPixelBuffer?
-        guard let pool = VTCompressionSessionGetPixelBufferPool(session),
-              CVPixelBufferPoolCreatePixelBuffer(nil, pool, &destination) == kCVReturnSuccess,
-              let destination else { return nil }
-
         // Keep the negotiated dimensions even in portrait. Windows receives
         // upright, unmirrored pixels, not an EXIF tag or a movie track matrix.
         var image = CIImage(cvPixelBuffer: buffer)
@@ -69,8 +71,20 @@ final class CameraEncoder {
         let transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
                                           tx: canvas.midX - image.extent.midX * scale,
                                           ty: canvas.midY - image.extent.midY * scale)
-        let frame = image.transformed(by: transform).composited(over: CIImage(color: .black))
-        context.render(frame.cropped(to: canvas), to: destination, bounds: canvas, colorSpace: colorSpace)
+        let frame = image.transformed(by: transform).composited(over: CIImage(color: .black)).cropped(to: canvas)
+        guard let session else {
+            // One independently decodable JPEG per pull, without capture metadata.
+            let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
+            guard let jpeg = context.jpegRepresentation(of: frame.settingProperties([:]), colorSpace: colorSpace,
+                                                        options: [quality: 0.6]),
+                  jpeg.count <= 1_048_576 else { return nil }
+            return jpeg
+        }
+        var destination: CVPixelBuffer?
+        guard let pool = VTCompressionSessionGetPixelBufferPool(session),
+              CVPixelBufferPoolCreatePixelBuffer(nil, pool, &destination) == kCVReturnSuccess,
+              let destination else { return nil }
+        context.render(frame, to: destination, bounds: canvas, colorSpace: colorSpace)
 
         // The next frame isn't requested until this one is delivered. Flush
         // even a buffering encoder so a single SampleRequest cannot deadlock.
