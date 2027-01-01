@@ -128,6 +128,7 @@ jobs:
           fi
           rm -rf build/ipa PadRDP-unsigned.ipa
           /usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' "$APP_PATH/Info.plist" | grep -q .
+          /usr/libexec/PlistBuddy -c 'Print :NSCameraUsageDescription' "$APP_PATH/Info.plist" | grep -q .
           mkdir -p build/ipa/Payload
           cp -R "$APP_PATH" build/ipa/Payload/PadRDP.app
           (cd build/ipa && ditto -c -k --sequesterRsrc --keepParent Payload ../../PadRDP-unsigned.ipa)

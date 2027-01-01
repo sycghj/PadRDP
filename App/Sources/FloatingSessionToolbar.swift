@@ -6,11 +6,13 @@ struct FloatingSessionToolbar: View {
     private enum Mode { case expanded, badge, grip }
     @ObservedObject var controller: RemoteSessionController
     @ObservedObject private var microphone: SessionMicrophone
+    @ObservedObject private var camera: SessionCamera
     @Environment(\.openURL) private var openURL
 
     init(controller: RemoteSessionController) {
         self.controller = controller
         self.microphone = controller.microphone
+        self.camera = controller.camera
     }
 
     @State private var mode = Mode.badge
@@ -66,7 +68,14 @@ struct FloatingSessionToolbar: View {
                 placement = placement.moved(by: value.translation, in: area, bar: size)
             }
         return HStack(spacing: 6) {
-            if microphone.status == .recording {
+            if camera.capturing {
+                HStack(spacing: 2) {
+                    Image(systemName: "video.fill").foregroundStyle(.green)
+                    if microphone.status == .recording {
+                        Image(systemName: "mic.fill").foregroundStyle(.orange)
+                    }
+                }.font(.caption)
+            } else if microphone.status == .recording {
                 Image(systemName: "mic.fill").foregroundStyle(.orange)
             } else {
                 Image(systemName: mode == .expanded ? "chevron.compact.left" : "keyboard")
@@ -83,14 +92,46 @@ struct FloatingSessionToolbar: View {
         .gesture(drag.exclusively(before: TapGesture().onEnded { _ in toggle() }))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(mode == .expanded ? "折叠连接栏" : "展开连接栏")
-        .accessibilityValue(controller.metricsBadgeText + "，" + microphone.status.title)
+        .accessibilityValue(controller.metricsBadgeText + "，" + microphone.status.title + "，" + camera.status.title)
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { toggle() }
+    }
+
+    @ViewBuilder private var cameraControls: some View {
+        if camera.status != .disabled {
+            Button {
+                if camera.status == .denied, let url = URL(string: UIApplication.openSettingsURLString) {
+                    openURL(url)
+                } else {
+                    camera.toggle()
+                    controller.restoreHardwareFocus()
+                }
+            } label: {
+                Label(camera.status.title, systemImage: camera.capturing ? "video.fill" :
+                    (camera.status == .ready ? "video" : "video.slash"))
+                    .font(.caption)
+                    .foregroundStyle(camera.capturing ? Color.green : Color.white)
+                    .padding(.horizontal, 9)
+                    .frame(height: 44)
+            }
+            if camera.capturing || camera.status == .ready || camera.status == .failed {
+                Button {
+                    camera.flip()
+                    controller.restoreHardwareFocus()
+                } label: {
+                    Label(camera.front ? "切到后置" : "切到前置", systemImage: "camera.rotate")
+                        .font(.caption)
+                        .padding(.horizontal, 8)
+                        .frame(height: 44)
+                }
+            }
+        }
     }
 
     private var controls: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
+                cameraControls
                 if microphone.status != .disabled {
                     Button {
                         if microphone.status == .denied, let url = URL(string: UIApplication.openSettingsURLString) {

@@ -169,6 +169,10 @@ private struct ConnectionLauncherView: View {
                     Text("默认关闭。开启后，远端应用可在 PadRDP 位于前台时使用麦克风。展开悬浮栏可随时静音，本次静音不影响下次连接。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    Toggle("将 iPad 摄像头重定向到 Windows", isOn: $controller.draftProfile.cameraRedirectionEnabled)
+                    Text("默认关闭。开启后，远端应用可在 PadRDP 位于前台时使用前置摄像头。展开悬浮栏可切换镜头或临时关闭。返回前台后可能需要在 Windows 重新打开相机。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 Section {

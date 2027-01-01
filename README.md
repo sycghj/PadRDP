@@ -70,6 +70,16 @@ git push -u origin main
 
 若曾拒绝授权，可点悬浮栏的「打开设置」允许麦克风，再重新打开 Windows 录音应用。远端须允许音频采集重定向，并提供 8–48 kHz、单声道或双声道的 16 位 PCM。客户端不将音频保存到文件。重签工具须保留 `Info.plist` 的 `NSMicrophoneUsageDescription`，无需特殊 entitlement 或后台录音权限。
 
+### 在 Windows 使用 iPad 摄像头
+
+1. 在主机配置中打开「将 iPad 摄像头重定向到 Windows」，重新连接并允许相机访问。默认关闭，和麦克风、音频回传互相独立。
+2. 在 Windows 视频应用中选择名称含 `PadRDP Camera` 的设备。会话默认使用前置镜头。展开悬浮栏可以切换前后镜头、关闭或重新启用摄像头。绿色视频图标表示相机正在启动或采集中。
+3. 切出前台或临时关闭时会停止采集并从 Windows 移除设备。返回前台后仅在未临时关闭时重新提供设备，部分应用需要重新选择相机。相机被占用时，先退出占用应用，再点悬浮栏重试。拒绝授权后可点「打开设置」更改权限。
+
+远端需允许视频捕获重定向和应用访问相机。若悬浮栏一直显示「等待 Windows 摄像头通道」，说明客户端尚未收到服务器的通道打开或版本协商响应。重签时须保留 `NSCameraUsageDescription`，无需后台相机权限或特殊 entitlement。客户端不把视频写入文件。
+
+实现采用 [MS-RDPECAM](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpecam/92af6790-b79c-4813-9c07-7c545bed0242) v2（可协商 v1），复用 RDPKit 的自定义动态通道和分片。Windows 只看到一个彩色视频流，不能远程切换镜头。可选 H.264 1280×720 或 640×480，标称 30 fps；实际帧率受远端请求和网络影响。画面按设备方向等比缩放，竖屏两侧留黑。
+
 ## 4. 目录结构与自定义二次开发指南
 
 **本地构建**（macOS、Xcode 26、Swift 6.2+）：先在仓库根目录执行 `bash Scripts/prepare-rdpkit.sh`，再执行 `swift test --package-path Packages/PadRDPCore` 或 `xcodegen generate`。Actions 的测试和打包任务都会自动执行准备步骤。

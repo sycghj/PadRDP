@@ -61,6 +61,7 @@ final class RemoteSessionController: ObservableObject {
     private var clipboardSession: RDPClipboardSession?
     private var remoteAudioPlayer = RDPAudioPlayer()
     let microphone = SessionMicrophone()
+    let camera = SessionCamera()
 
     private var arbiter: KeyboardEventArbiter
     private var scrollAccumulator = RDPScrollWheelAccumulator()
@@ -211,6 +212,10 @@ final class RemoteSessionController: ObservableObject {
             configuration.customDynamicChannels.insert(RDPConnectionConfiguration.audioInputChannelName)
             microphone.begin(playbackEnabled: draftProfile.audioPlaybackEnabled)
         }
+        if draftProfile.cameraRedirectionEnabled {
+            configuration.customDynamicChannels.formUnion(CameraEnumerator.channels)
+            camera.begin()
+        }
         // Retries past the first-launch iPadOS Local Network Privacy permission dialog.
         configuration.connectAttempts = 3
         configuration.connectRetryDelay = 1.0
@@ -241,6 +246,7 @@ final class RemoteSessionController: ObservableObject {
                     if self.phase != .connected {
                         self.phase = .connected
                         self.microphone.setForeground(self.displayState.isActive)
+                        self.camera.setForeground(self.displayState.isActive)
                         self.syncInputGate()
                         self.restoreHardwareFocus()
                     }
@@ -284,13 +290,22 @@ final class RemoteSessionController: ObservableObject {
                     }
                 },
                 onDynamicChannelOpen: { channel in
-                    recipient.deliver { $0.microphone.opened(channel) }
+                    recipient.deliver {
+                        if CameraEnumerator.channels.contains(channel.channelName) { $0.camera.opened(channel) }
+                        else { $0.microphone.opened(channel) }
+                    }
                 },
                 onDynamicChannelData: { channel, data in
-                    recipient.deliver { $0.microphone.received(data, on: channel) }
+                    recipient.deliver {
+                        if CameraEnumerator.channels.contains(channel.channelName) { $0.camera.received(data, on: channel) }
+                        else { $0.microphone.received(data, on: channel) }
+                    }
                 },
                 onDynamicChannelClose: { channel in
-                    recipient.deliver { $0.microphone.closed(channel) }
+                    recipient.deliver {
+                        if CameraEnumerator.channels.contains(channel.channelName) { $0.camera.closed(channel) }
+                        else { $0.microphone.closed(channel) }
+                    }
                 },
                 onClipboardReady: { session in
                     recipient.deliver { controller in
@@ -350,6 +365,7 @@ final class RemoteSessionController: ObservableObject {
         resizeDebounceTask = nil
         // A new desktop has no known cursor location yet.
         arbiter.inputState = RDPInputStateTracker()
+        camera.end()
         activeSession?.cancel()
         activeSession = nil
         inputSession = nil
@@ -412,6 +428,7 @@ final class RemoteSessionController: ObservableObject {
             resizeDebounceTask?.cancel()
             releaseAllInputs(reason: .focusLost)
             syncInputGate()
+            camera.setForeground(false)
             microphone.setForeground(false)
             return
         }
@@ -425,6 +442,7 @@ final class RemoteSessionController: ObservableObject {
         scheduleAutoResizeIfNeeded()
         restoreHardwareFocus()
         microphone.setForeground(true)
+        camera.setForeground(true)
     }
 
     func restoreHardwareFocus() {

@@ -80,6 +80,11 @@ public struct ConnectionProfile: Codable, Equatable, Identifiable, Sendable {
     public var audioPlaybackEnabled: Bool
     // Optional storage lets Codable read v1 profiles without losing their IDs/Keychain links.
     private var microphoneEnabled: Bool?
+    private var cameraEnabled: Bool?
+    public var cameraRedirectionEnabled: Bool {
+        get { cameraEnabled == true }
+        set { cameraEnabled = newValue ? true : nil }
+    }
     public var microphoneRedirectionEnabled: Bool {
         get { microphoneEnabled == true }
         set { microphoneEnabled = newValue ? true : nil }
@@ -96,7 +101,8 @@ public struct ConnectionProfile: Codable, Equatable, Identifiable, Sendable {
         graphicsProfile: RDPGraphicsCapabilityProfile = .automatic,
         clipboardChannelEnabled: Bool = false,
         audioPlaybackEnabled: Bool = false,
-        microphoneRedirectionEnabled: Bool = false
+        microphoneRedirectionEnabled: Bool = false,
+        cameraRedirectionEnabled: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -109,6 +115,7 @@ public struct ConnectionProfile: Codable, Equatable, Identifiable, Sendable {
         self.clipboardChannelEnabled = clipboardChannelEnabled
         self.audioPlaybackEnabled = audioPlaybackEnabled
         self.microphoneRedirectionEnabled = microphoneRedirectionEnabled
+        self.cameraRedirectionEnabled = cameraRedirectionEnabled
     }
 
     public var identity: RDPConnectionIdentity {
