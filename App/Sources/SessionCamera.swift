@@ -58,15 +58,17 @@ final class SessionCamera: ObservableObject {
         status = .waiting
     }
 
-    func end() {
+    func end(preserveControls: Bool = false) {
         enabled = false
         permission?.cancel()
         permission = nil
         resetEnumeration()
         foreground = false
-        off = false
+        if !preserveControls {
+            off = false
+            front = true
+        }
         failed = false
-        front = true
         status = .disabled
     }
 

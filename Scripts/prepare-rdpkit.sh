@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 revision=bd2091c9c7229c1a6995be5026b5600c4e0140aa
-patch="$PWD/Scripts/rdpkit-audio-input.patch"
+patches=("$PWD"/Scripts/rdpkit-*.patch)
 dest=Packages/PadRDPCore/Vendor/RDPKit
 
 if [[ ! -e "$dest" ]]; then
@@ -16,8 +16,16 @@ if [[ "$(git rev-parse HEAD)" != "$revision" ]]; then
     echo 'Unexpected RDPKit checkout. Check Vendor/RDPKit before building.' >&2
     exit 1
 fi
-if git diff --quiet HEAD && git apply --check "$patch"; then
-    git apply "$patch"
+# A previous run may already have applied some of the independent patches.
+# Refuse conflicts before applying any pending changes. Never reset local edits.
+pending=()
+for patch in "${patches[@]}"; do
+    if ! git apply --check --reverse "$patch" 2>/dev/null; then
+        git apply --check "$patch"
+        pending+=("$patch")
+    fi
+done
+if (( ${#pending[@]} )); then
+    git apply "${pending[@]}"
 fi
-# Also check repeat runs, without overwriting local changes.
-git apply --check --reverse "$patch"
+git apply --check --reverse "${patches[@]}"

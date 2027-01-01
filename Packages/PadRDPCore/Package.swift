@@ -15,7 +15,7 @@ let package = Package(
         ),
     ],
     dependencies: [
-        // Pinned 0.11.0 + INFO_AUDIOCAPTURE. Run bash Scripts/prepare-rdpkit.sh first.
+        // Pinned 0.11.0 + local patches. Run bash Scripts/prepare-rdpkit.sh first.
         .package(path: "Vendor/RDPKit"),
     ],
     targets: [
@@ -27,7 +27,11 @@ let package = Package(
         ),
         .testTarget(
             name: "PadRDPCoreTests",
-            dependencies: ["PadRDPCore", .product(name: "RDPKit", package: "RDPKit")]
+            dependencies: [
+                "PadRDPCore",
+                .product(name: "RDPKit", package: "RDPKit"),
+                .product(name: "RDPKitTesting", package: "RDPKit"),
+            ]
         ),
     ]
 )

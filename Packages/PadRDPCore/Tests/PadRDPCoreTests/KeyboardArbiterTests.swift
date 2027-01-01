@@ -152,18 +152,18 @@ struct KeyboardArbiterTests {
             trusted: false,
             sha256: "aa:bb:cc:11",
             warnings: [],
-            host: "192.168.1.100"
+            host: "desktop.example.invalid"
         )
         #expect(store.refusal(of: cert1, port: 3389) == .untrusted)
 
-        store.trust(host: "192.168.1.100", port: 3389, sha256: "aa:bb:cc:11")
+        store.trust(host: "desktop.example.invalid", port: 3389, sha256: "aa:bb:cc:11")
         #expect(store.refusal(of: cert1, port: 3389) == nil)
 
         let changedCert = RDPServerCertificateInfo(
             trusted: false,
             sha256: "dd:ee:ff:22",
             warnings: [],
-            host: "192.168.1.100"
+            host: "desktop.example.invalid"
         )
         // Even if acceptsUntrusted were true, a changed pinned certificate MUST be refused (.changed)
         #expect(store.refusal(of: changedCert, port: 3389, acceptsUntrusted: true) == .changed)

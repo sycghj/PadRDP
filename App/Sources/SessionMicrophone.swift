@@ -45,11 +45,11 @@ final class SessionMicrophone: ObservableObject {
         status = .waiting
     }
 
-    func end() {
+    func end(preserveControls: Bool = false) {
         enabled = false
         permissionTask?.cancel()
         permissionTask = nil
-        muted = false
+        if !preserveControls { muted = false }
         foreground = false
         interrupted = false
         playbackEnabled = false

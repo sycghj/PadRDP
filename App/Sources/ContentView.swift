@@ -24,7 +24,7 @@ struct ContentView: View {
             controller.syncInputGate()
             controller.restoreHardwareFocus()
         }) {
-            SafeTextPasteSheet(controller: controller)
+            SafeTextPasteSheet(controller: controller, clipboard: controller.clipboard)
         }
         .sheet(item: $controller.certificatePrompt, onDismiss: {
             controller.syncInputGate()
@@ -92,12 +92,23 @@ private struct ConnectionLauncherView: View {
             }
         } detail: {
             Form {
-                if case let .failed(message) = controller.phase {
+                if case let .ended(notice) = controller.phase {
                     Section {
-                        Label(message, systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.red)
+                        Label(notice.reason, systemImage: notice.informational ? "info.circle" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(notice.informational ? Color.blue : Color.orange)
+                            .font(.headline)
+                        Text(notice.suggestion)
                             .font(.subheadline)
+                        if !notice.details.isEmpty {
+                            DisclosureGroup("技术详情") {
+                                Text(verbatim: notice.details)
+                                    .font(.caption.monospaced())
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
                     }
+                    .id(notice.details)
                 }
 
                 Section("主机与地址") {
@@ -106,7 +117,7 @@ private struct ConnectionLauncherView: View {
                             .multilineTextAlignment(.trailing)
                     }
                     LabeledContent("地址 / IP") {
-                        TextField("192.168.1.100 或 Tailscale IP", text: $controller.draftProfile.host)
+                        TextField("主机名或 IP 地址", text: $controller.draftProfile.host)
                             .keyboardType(.URL)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
@@ -145,7 +156,7 @@ private struct ConnectionLauncherView: View {
                     Text("认证信息 (NTLM / CredSSP)")
                 } footer: {
                     DisclosureGroup("Win11 微软在线账号首次连接提示", isExpanded: $showNTLMSetupTip) {
-                        Text("开源 RDP 协议栈均通过标准 NTLM 认证。若远端 Windows 平时仅用 PIN 登录，首次连接前请在电脑本地终端运行一次：\nrunas /u:MicrosoftAccount\\your_account@outlook.com cmd.exe\n输入一次微软账户密码完成本地哈希缓存后，即可直接连入。")
+                        Text("开源 RDP 协议栈均通过标准 NTLM 认证。若远端 Windows 平时仅用 PIN 登录，首次连接前请在电脑本地终端运行一次：\nrunas /u:MicrosoftAccount\\你的微软账户邮箱 cmd.exe\n输入一次微软账户密码完成本地哈希缓存后，即可直接连入。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .padding(.top, 4)
@@ -163,7 +174,6 @@ private struct ConnectionLauncherView: View {
                             Text(profile.displayName).tag(profile)
                         }
                     }
-                    Toggle("启用 RDP 剪贴板通道（注意：Win11 建连时会清空远端剪贴板）", isOn: $controller.draftProfile.clipboardChannelEnabled)
                     Toggle("启用远程音频回传", isOn: $controller.draftProfile.audioPlaybackEnabled)
                     Toggle("将 iPad 麦克风重定向到 Windows", isOn: $controller.draftProfile.microphoneRedirectionEnabled)
                     Text("默认关闭。开启后，远端应用可在 PadRDP 位于前台时使用麦克风。展开悬浮栏可随时静音，本次静音不影响下次连接。")
@@ -177,6 +187,36 @@ private struct ConnectionLauncherView: View {
                         }
                     }
                     Text("默认关闭。开启后，远端应用可在 PadRDP 位于前台时使用前置摄像头。展开悬浮栏可切换镜头或临时关闭。返回前台后可能需要在 Windows 重新打开相机。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("剪贴板与后台连接") {
+                    Picker("文字剪贴板", selection: $controller.draftProfile.clipboardMode) {
+                        Text("关闭").tag(ClipboardMode.off)
+                        Text("手动收发").tag(ClipboardMode.manual)
+                        Text("前台双向自动同步").tag(ClipboardMode.automatic)
+                    }
+                    if controller.draftProfile.clipboardChannelEnabled {
+                        Text("启用后，连接或重连时 Windows 可能清空原剪贴板。仅支持纯文本。")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        if controller.draftProfile.clipboardMode == .automatic {
+                            Text("复制的文字可能包含密码。返回前台会同步在其他 App 新复制的文字，Windows 复制的文字也会覆盖 iPad 剪贴板。iPadOS 可能询问粘贴权限。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text("默认不接管 Windows 剪贴板，仍可通过悬浮栏直接输入文字。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Picker("切到后台", selection: $controller.draftProfile.backgroundConnectionPolicy) {
+                        Text("尽量保持，断线后手动连接").tag(BackgroundPolicy.keep)
+                        Text("尽量保持，回前台时尝试重连").tag(BackgroundPolicy.resume)
+                        Text("立即断开").tag(BackgroundPolicy.disconnect)
+                    }
+                    Text("离开前台即停用麦克风和摄像头。iPadOS 可能挂起或终止应用。自动重连仅针对已连接会话的网络中断，最多尝试一次。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -396,12 +436,16 @@ private struct KeyRemapSettingsSheet: View {
 private struct SafeTextPasteSheet: View {
     @ObservedObject var controller: RemoteSessionController
     @Environment(\.dismiss) private var dismiss
-    @State private var textToType: String = UIPasteboard.general.string ?? ""
+    @ObservedObject var clipboard: SessionClipboard
+    @State private var textToType = ""
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
+                    PasteButton(payloadType: String.self) { values in
+                        textToType = values.joined(separator: "\n")
+                    }
                     TextEditor(text: $textToType)
                         .frame(minHeight: 140)
                 } header: {
@@ -419,25 +463,31 @@ private struct SafeTextPasteSheet: View {
                         Label("发送到远端光标处", systemImage: "paperplane.fill")
                     }
                     .disabled(textToType.isEmpty)
+                }
 
-                    if controller.draftProfile.clipboardChannelEnabled {
+                if controller.draftProfile.clipboardChannelEnabled {
+                    Section("双向文字剪贴板") {
+                        Text(clipboard.status)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                         Button {
-                            UIPasteboard.general.string = textToType
-                            controller.pushLocalClipboardToRemoteChannel()
-                            dismiss()
+                            clipboard.push(textToType)
                         } label: {
-                            Label("同步到 Windows 剪贴板", systemImage: "arrow.up.doc.on.clipboard")
+                            Label("将上方文字复制到 Windows", systemImage: "arrow.up.doc.on.clipboard")
                         }
-
-                        Button {
-                            controller.pullRemoteClipboardOnce()
-                            dismiss()
-                        } label: {
-                            Label("拉取 Windows 当前剪贴板到 iPad", systemImage: "arrow.down.doc.on.clipboard")
+                        .disabled(!clipboard.ready || textToType.isEmpty)
+                        if controller.draftProfile.clipboardMode == .manual {
+                            Button {
+                                clipboard.pull()
+                            } label: {
+                                Label("将 Windows 文字复制到 iPad", systemImage: "arrow.down.doc.on.clipboard")
+                            }
+                            .disabled(!clipboard.ready)
                         }
                     }
                 }
             }
+            .onDisappear { clipboard.cancelPull() }
             .navigationTitle("文字与剪贴板工具")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

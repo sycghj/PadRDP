@@ -1,0 +1,43 @@
+diff --git a/Sources/RDPKit/Clipboard.swift b/Sources/RDPKit/Clipboard.swift
+index 9a95472..0160b5d 100644
+--- a/Sources/RDPKit/Clipboard.swift
++++ b/Sources/RDPKit/Clipboard.swift
+@@ -1143,6 +1143,25 @@ public final class RDPClipboardSession: @unchecked Sendable {
+         return queuedEvent
+     }
+
++    /// Request only the currently advertised CF_UNICODETEXT. Keep the list for a
++    /// retry, without subscribing to any later copy or reusing its response.
++    public func requestCurrentUnicodeText() -> Int? {
++        let number: Int? = lock.withLock {
++            guard hasAnsweredMonitorReady, !isClosed, !isFetchingRemoteCopies,
++                  unfetchedRemoteCopyRequests?.contains(.unicodeText) == true else { return nil }
++            replaceRemoteCopy(with: [.unicodeText])
++            return remoteCopyID
++        }
++        if number != nil { sendNextFormatDataRequest() }
++        return number
++    }
++
++    /// A new Format List, publish, reset or fetch cancellation invalidates a
++    /// response already queued for delivery to the application.
++    public func isCurrentCopy(_ number: Int) -> Bool {
++        lock.withLock { !isClosed && remoteCopyID == number }
++    }
++
+     /// The next event another thread queued, once: what turning fetching on found for a copy
+     /// announced while it was off, unless a newer copy, local or remote, has replaced that one
+     /// since, then the progress of pastes from files on disk; nil when there is none.
+@@ -1295,7 +1314,11 @@ public final class RDPClipboardSession: @unchecked Sendable {
+                 formatDataRequests = []
+                 isAwaitingFormatData = false
+                 unansweredFormatListCount = 0
+-                // `onClipboardReady` decides again, as on the first start.
++                if hasAnsweredMonitorReady {
++                    unfetchedRemoteCopyRequests = nil
++                    replaceRemoteCopy(with: [])
++                }
++                // Decide again, as on the first start.
+                 return setFetchingLocked(initiallyFetchesRemoteCopies)
+             }
+             respondToMonitorReady()

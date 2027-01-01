@@ -21,7 +21,7 @@ final class RemoteSessionController: ObservableObject {
         case disconnected
         case connecting(String)
         case connected
-        case failed(String)
+        case ended(ConnectionNotice)
     }
 
     @Published var profiles: [ConnectionProfile]
@@ -37,7 +37,6 @@ final class RemoteSessionController: ObservableObject {
     @Published var isShowingPasteSheet = false
     @Published var isSoftwareKeyboardActive = false
     @Published var metricsBadgeText = "待连接"
-    @Published var latestRemoteClipboardText: String?
 
     private var displayState = SessionDisplayState<RDPDecodedFramePresentation>()
     weak var videoView: RemoteDesktopVideoUIView?
@@ -58,7 +57,8 @@ final class RemoteSessionController: ObservableObject {
     private var activeSession: RDPLiveSession?
     private var inputSession: RDPInputSession?
     private var displayControlSession: RDPDisplayControlSession?
-    private var clipboardSession: RDPClipboardSession?
+    let clipboard = SessionClipboard()
+    private var background = BackgroundSession()
     private var remoteAudioPlayer = RDPAudioPlayer()
     let microphone = SessionMicrophone()
     let camera = SessionCamera()
@@ -96,7 +96,7 @@ final class RemoteSessionController: ObservableObject {
         switch phase {
         case .connecting, .connected:
             true
-        case .disconnected, .failed:
+        case .disconnected, .ended:
             false
         }
     }
@@ -104,6 +104,7 @@ final class RemoteSessionController: ObservableObject {
     // MARK: - Profile & Remap Management
 
     func selectProfile(_ profile: ConnectionProfile) {
+        if selectedProfileID != profile.id, case .ended = phase { phase = .disconnected }
         selectedProfileID = profile.id
         draftProfile = profile
         draftPassword = passwordStore.password(for: profile.id) ?? ""
@@ -160,13 +161,18 @@ final class RemoteSessionController: ObservableObject {
 
     func connect() {
         saveCurrentDraftProfile()
-        disconnect(resetError: true)
+        disconnect()
+        startConnection(resuming: false)
+    }
+
+    private func startConnection(resuming: Bool) {
+        background = BackgroundSession(policy: draftProfile.backgroundConnectionPolicy)
 
         let target: RDPConnectionTarget
         do {
             target = try RDPConnectionTarget(host: draftProfile.host, port: draftProfile.port)
         } catch {
-            phase = .failed(String(describing: error))
+            phase = .ended(ConnectionNotice(validation: error))
             return
         }
 
@@ -178,7 +184,7 @@ final class RemoteSessionController: ObservableObject {
                 password: draftPassword
             )
         } catch {
-            phase = .failed(String(describing: error))
+            phase = .ended(ConnectionNotice(validation: error))
             return
         }
 
@@ -217,7 +223,13 @@ final class RemoteSessionController: ObservableObject {
             camera.begin(codec: draftProfile.cameraCodec)
         }
         // Retries past the first-launch iPadOS Local Network Privacy permission dialog.
-        configuration.connectAttempts = 3
+        configuration.connectAttempts = resuming ? 1 : 3
+        if draftProfile.backgroundConnectionPolicy == .resume {
+            configuration.tcpKeepalive = RDPTCPKeepalive(
+                idleSeconds: 10, intervalSeconds: 3, probeCount: 3, unacknowledgedDataTimeoutSeconds: 12
+            )
+        }
+        clipboard.begin(draftProfile.clipboardMode)
         configuration.connectRetryDelay = 1.0
         let sessionConfiguration = configuration
 
@@ -234,7 +246,7 @@ final class RemoteSessionController: ObservableObject {
         metricsWindowStart = Date()
         currentDesktopLabel = "\(desktopSize.width)×\(desktopSize.height)"
         metricsBadgeText = "连接中 \(target.host):\(target.port)…"
-        phase = .connecting("正在连接 \(target.host):\(target.port)…")
+        phase = .connecting(resuming ? "网络连接已中断，正在恢复会话…" : "正在连接 \(target.host):\(target.port)…")
 
         session.start(
             events: RDPLiveSession.Events(
@@ -247,6 +259,7 @@ final class RemoteSessionController: ObservableObject {
                         self.phase = .connected
                         self.microphone.setForeground(self.displayState.isActive)
                         self.camera.setForeground(self.displayState.isActive)
+                        self.clipboard.setForeground(self.displayState.isActive)
                         self.syncInputGate()
                         self.restoreHardwareFocus()
                     }
@@ -308,19 +321,17 @@ final class RemoteSessionController: ObservableObject {
                     }
                 },
                 onClipboardReady: { session in
-                    recipient.deliver { controller in
-                        controller.clipboardSession = session
-                    }
+                    recipient.deliver { $0.clipboard.opened(session) }
                 },
-                onClipboardText: { text, _ in
-                    recipient.deliver { controller in
-                        controller.latestRemoteClipboardText = text
-                        UIPasteboard.general.string = text
-                    }
+                onClipboardText: { text, number in
+                    recipient.deliver { $0.clipboard.received(text, number: number) }
+                },
+                onClipboardRemoteCopyUnavailable: { _, number in
+                    recipient.deliver { $0.clipboard.received(nil, number: number) }
                 },
                 onAudioSample: { sample in
                     recipient.deliver { controller in
-                        guard audioEnabled else {
+                        guard audioEnabled, controller.displayState.isActive else {
                             return
                         }
                         _ = try? controller.remoteAudioPlayer.enqueue(sample)
@@ -359,43 +370,50 @@ final class RemoteSessionController: ObservableObject {
         connect()
     }
 
-    func disconnect(resetError: Bool = true) {
+    func disconnect() {
+        background = BackgroundSession()
+        endSession()
+        phase = .disconnected
+    }
+
+    private func endSession(preserveControls: Bool = false) {
         releaseAllInputs(reason: .sessionEnded)
         resizeDebounceTask?.cancel()
         resizeDebounceTask = nil
         // A new desktop has no known cursor location yet.
         arbiter.inputState = RDPInputStateTracker()
-        camera.end()
+        camera.end(preserveControls: preserveControls)
         activeSession?.cancel()
         activeSession = nil
         inputSession = nil
         displayControlSession = nil
-        clipboardSession = nil
+        clipboard.end()
         remoteAudioPlayer.reset()
-        microphone.end()
+        microphone.end(preserveControls: preserveControls)
         displayState.clear()
         videoView?.clear()
         isSoftwareKeyboardActive = false
-        if resetError {
-            phase = .disconnected
-            metricsBadgeText = "未连接"
-        }
+        isShowingPasteSheet = false
+        isShowingRemapSheet = false
+        metricsBadgeText = "未连接"
     }
 
     private func handleSessionEnded(report: RDPConnectionReport) {
-        disconnect(resetError: false)
-
-        // If a certificate prompt triggered cancellation, keep the prompt visible cleanly.
-        if certificatePrompt != nil {
-            phase = .disconnected
+        guard certificatePrompt == nil, let notice = ConnectionNotice(report: report) else {
+            disconnect()
             return
         }
-
-        if let failure = report.failure, failure != .cancelled {
-            let detail = report.error ?? String(describing: failure)
-            phase = .failed("连接断开 [\(report.stage)]：\(detail)")
-        } else {
-            phase = .disconnected
+        let action = background.ended(
+            wasConnected: phase == .connected, transient: notice.transient, active: displayState.isActive
+        )
+        endSession(preserveControls: action == .reconnect || action == .waitForForeground)
+        switch action {
+        case .waitForForeground:
+            phase = .connecting("连接已中断，返回前台后将尝试重连…")
+        case .reconnect:
+            startConnection(resuming: true)
+        default:
+            phase = .ended(notice)
         }
     }
 
@@ -412,8 +430,7 @@ final class RemoteSessionController: ObservableObject {
             refusal: refusal,
             warnings: info.warnings.map(\.message)
         )
-        disconnect(resetError: false)
-        phase = .disconnected
+        disconnect()
     }
 
     // MARK: - Scene & Focus Gate Management
@@ -423,15 +440,31 @@ final class RemoteSessionController: ObservableObject {
         let action = displayState.setActivity(activity)
         // A background notification often follows an earlier loss of input focus.
         if action == .clear { videoView?.clear() }
-        guard wasActive != displayState.isActive else { return }
-        guard displayState.isActive else {
+        if wasActive && !displayState.isActive {
             resizeDebounceTask?.cancel()
             releaseAllInputs(reason: .focusLost)
             syncInputGate()
             camera.setForeground(false)
             microphone.setForeground(false)
-            return
+            clipboard.setForeground(false)
+            remoteAudioPlayer.reset()
         }
+
+        // A true background transition can follow .inactive without changing isActive.
+        // Process it separately from the display and input gates.
+        if isSessionPresented {
+            switch background.activity(activity) {
+            case .disconnect:
+                disconnect()
+                phase = .ended(.backgroundDisconnect)
+                return
+            case .reconnect:
+                startConnection(resuming: true)
+                return
+            default: break
+            }
+        }
+        guard !wasActive, displayState.isActive else { return }
         syncInputGate()
         guard phase == .connected else { return }
         if action == .restore {
@@ -443,6 +476,7 @@ final class RemoteSessionController: ObservableObject {
         restoreHardwareFocus()
         microphone.setForeground(true)
         camera.setForeground(true)
+        clipboard.setForeground(true)
     }
 
     func restoreHardwareFocus() {
@@ -614,12 +648,13 @@ final class RemoteSessionController: ObservableObject {
     /// Sends text directly to the active remote cursor via paced UTF-16 Unicode events without
     /// modifying or clearing the remote Windows clipboard (ideal for FlowVoice / dictation paste!).
     func sendUnicodeString(_ text: String) {
-        guard !text.isEmpty, let inputSession else {
+        guard displayState.isActive, phase == .connected, !text.isEmpty, let inputSession else {
             return
         }
-        let utf16Units = Array(text.utf16)
+        let utf16Units = Array(ClipboardSync.localText(text).utf16)
         Task { @MainActor in
             for unit in utf16Units {
+                guard self.displayState.isActive, self.inputSession === inputSession else { return }
                 if unit == 0x000A || unit == 0x000D {
                     inputSession.send([
                         .keyboard(scancode: WindowsScancode.enter, isReleased: false),
@@ -637,21 +672,6 @@ final class RemoteSessionController: ObservableObject {
                 }
             }
         }
-    }
-
-    func pushLocalClipboardToRemoteChannel() {
-        guard let text = UIPasteboard.general.string, !text.isEmpty else {
-            return
-        }
-        if let clipboardSession {
-            clipboardSession.publishLocalUnicodeText(text)
-        } else {
-            sendUnicodeString(text)
-        }
-    }
-
-    func pullRemoteClipboardOnce() {
-        clipboardSession?.startFetchingRemoteCopies()
     }
 
     func toggleSoftwareKeyboard() {

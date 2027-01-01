@@ -174,7 +174,7 @@ struct FloatingSessionToolbar: View {
                 Button {
                     controller.isShowingPasteSheet = true
                 } label: {
-                    Label("发送文字", systemImage: "doc.on.clipboard")
+                    Label("文字与剪贴板", systemImage: "doc.on.clipboard")
                         .font(.caption)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 5)

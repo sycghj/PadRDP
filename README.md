@@ -19,7 +19,7 @@
 首次连接前，请在被控 Windows 电脑的本地终端执行一次：
 
 ```cmd
-runas /u:MicrosoftAccount\your_account@outlook.com cmd.exe
+runas /u:MicrosoftAccount\你的微软账户邮箱 cmd.exe
 ```
 
 按提示输入一次**微软账户完整密码**，弹出 `cmd` 窗口即代表本地密码哈希已缓存成功（之后可直接关掉该窗口）。
@@ -57,7 +57,7 @@ git push -u origin main
 3. 首次安装后在 iPad 上确认：
    - `设置 → 通用 → VPN 与设备管理` → 信任开发者证书；
    - `设置 → 隐私与安全性 → 开发者模式` → 开启。
-4. 打开 **PadRDP**，选择内置的局域网或 Tailscale 配置，输入密码连接：
+4. 打开 **PadRDP**，选择内置的局域网或 Tailscale 配置，填写地址和登录信息后连接：
    - 首次连接会弹出**服务器 TLS 证书 SHA-256 指纹确认**（在发送密码前安全拦截），点「信任此证书并连接」即可进入桌面。
 
 ---
@@ -82,11 +82,29 @@ git push -u origin main
 
 实现采用 [MS-RDPECAM](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpecam/92af6790-b79c-4813-9c07-7c545bed0242) v2（可协商 v1），复用 RDPKit 的自定义动态通道和分片。Windows 只看到一个彩色视频流，不能远程切换镜头。支持 1280×720 和 640×480，标称 30 fps，实际帧率受远端请求和网络影响。画面按设备方向等比缩放，竖屏两侧留黑。
 
+## 剪贴板、后台和连接提示
+
+每台主机都可以单独配置。旧版保存的剪贴板开关继续有效，已开启的连接使用手动模式。新增配置默认关闭共享。
+
+- **关闭**时不加入 `cliprdr`。悬浮栏的「文字与剪贴板」仍可使用系统粘贴按钮或手动输入，再点「发送到远端光标处」。该动作直接发送 Unicode 按键。
+- **手动收发**时，在工具内粘贴或编辑文字后可复制到 Windows。在 Windows 新复制一段文字，点「将 Windows 文字复制到 iPad」只读取这次公布的纯文本。没有可用格式时请在 Windows 重新复制。关闭面板、失焦或等待超过 8 秒都会取消本次接收。
+- **前台双向自动同步**时，连接后在 Windows 复制文字会更新 iPad 剪贴板。PadRDP 在前台每秒检查一次本地变化，返回前台也会检查。iPadOS 可能询问粘贴权限。不会主动发送连接前已有的 iPad 文字。若双方同时更新，优先保留新复制的本地内容。请只对可信主机启用，其他应用复制的密码也可能传给远端。
+
+仅同步 Unicode 纯文本。图片、文件、空内容和超限内容不会通过同步清空另一端。启用通道时，[MS-RDPECLIP 初始化流程](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeclip/3cd7e4d0-bd8e-4069-9974-d2961a20129e)要求发送格式列表。RDPKit 初次发送空列表，Windows 可能在连接或重连时清空原剪贴板。要保护已有内容请保持关闭。
+
+后台默认尽量保留原连接，掉线后手动连接。也可选择进入后台立即断开，或在回前台时尝试重连。应用失焦即释放按键、暂停采集与剪贴板同步。只有进入后台才清除显示表面，回前台恢复缓存画面并请求关键帧。iPadOS 可挂起或终止进程，没有无限保活保证，也不需要特殊后台权限。
+
+选择自动重连时，原连接仍可用就继续使用。已建立的会话在后台或返回前台后 40 秒内报告网络中断或超时，PadRDP 会在前台用原连接配置尝试一次，保留临时静音和关闭摄像头的选择。用户主动断开、收到会话结束原因、认证失败或证书待确认时不会自动重试。应用被系统终止后需手动连接。
+
+连接页显示中文原因和建议。展开「技术详情」可查看阶段、错误码及原始信息。阶段仅表示连接进度。按 [MS-RDPBCGR 的 ErrorInfo 定义](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a21a1bd9-2303-49c1-90ec-3932435c248c)，`0x00000011`（十进制 17）表示远程会话的显示驱动未能完成启动。若重连仍复现，可尝试固定分辨率并检查 Windows 显示驱动和远程桌面事件日志。对外分享技术详情前请遮盖主机和账户信息。
+
 ## 4. 目录结构与自定义二次开发指南
 
 **本地构建**（macOS、Xcode 26、Swift 6.2+）：先在仓库根目录执行 `bash Scripts/prepare-rdpkit.sh`，再执行 `swift test --package-path Packages/PadRDPCore` 或 `xcodegen generate`。Actions 的测试和打包任务都会自动执行准备步骤。
 
-RDPKit 0.11.0 已支持自定义动态通道，但未声明 `INFO_AUDIOCAPTURE`。准备脚本校验固定提交，在忽略的 `Packages/PadRDPCore/Vendor/RDPKit` 中应用 `Scripts/rdpkit-audio-input.patch`，不改动全局 SwiftPM 缓存。补丁仅在注册 `AUDIO_INPUT` 时声明采集能力，并提供通道可写状态。协议实现见 `AudioInputChannel.swift`（[MS-RDPEAI](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeai/d04ffa42-5a0f-4f80-abb1-cc26f71c9452)）。
+脚本还会应用 `Scripts/rdpkit-clipboard.patch`，让手动拉取只请求当前格式列表里的 Unicode 文本，按复制序号丢弃过期响应。重复运行会检查已应用的补丁，遇到冲突时停止。
+
+RDPKit 0.11.0 已支持自定义动态通道，但未声明 `INFO_AUDIOCAPTURE`。准备脚本校验固定提交，在忽略的 `Packages/PadRDPCore/Vendor/RDPKit` 中应用 `Scripts/rdpkit-audio-input.patch`，不改动全局 SwiftPM 缓存。音频补丁仅在注册 `AUDIO_INPUT` 时声明采集能力，并提供通道可写状态。协议实现见 `AudioInputChannel.swift`（[MS-RDPEAI](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeai/d04ffa42-5a0f-4f80-abb1-cc26f71c9452)）。
 
 想自己加任何新快捷键、宏按钮或手势，直接在 Windows 编辑器改对应 Swift 文件并 `git push` 即可：
 

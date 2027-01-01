@@ -74,9 +74,37 @@ public struct ConnectionProfile: Codable, Equatable, Identifiable, Sendable {
     public var domain: String
     public var resolutionPreset: DisplayResolutionPreset
     public var graphicsProfile: RDPGraphicsCapabilityProfile
-    /// Off by default in P0: joining `cliprdr` announces an empty Format List that causes Windows 11
-    /// to clear its current clipboard (which would disturb FlowVoice / host clipboard state).
-    public var clipboardChannelEnabled: Bool
+    // Keep the original JSON key for old installs. Missing keys never grant clipboard access.
+    private enum CodingKeys: String, CodingKey {
+        case id, name, host, port, username, domain, resolutionPreset, graphicsProfile
+        case clipboardEnabled = "clipboardChannelEnabled"
+        case automaticClipboard, backgroundPolicy, audioPlaybackEnabled
+        case microphoneEnabled, cameraEnabled, preferredCameraCodec
+    }
+    private var clipboardEnabled: Bool?
+    private var automaticClipboard: Bool?
+    private var backgroundPolicy: BackgroundPolicy?
+    public var clipboardChannelEnabled: Bool {
+        get { clipboardEnabled == true }
+        set {
+            clipboardEnabled = newValue
+            if !newValue { automaticClipboard = nil }
+        }
+    }
+    public var clipboardMode: ClipboardMode {
+        get {
+            guard clipboardChannelEnabled else { return .off }
+            return automaticClipboard == true ? .automatic : .manual
+        }
+        set {
+            clipboardChannelEnabled = newValue != .off
+            automaticClipboard = newValue == .automatic ? true : nil
+        }
+    }
+    public var backgroundConnectionPolicy: BackgroundPolicy {
+        get { backgroundPolicy ?? .keep }
+        set { backgroundPolicy = newValue == .keep ? nil : newValue }
+    }
     public var audioPlaybackEnabled: Bool
     // Optional storage lets Codable read v1 profiles without losing their IDs/Keychain links.
     private var microphoneEnabled: Bool?
@@ -117,7 +145,7 @@ public struct ConnectionProfile: Codable, Equatable, Identifiable, Sendable {
         self.domain = domain
         self.resolutionPreset = resolutionPreset
         self.graphicsProfile = graphicsProfile
-        self.clipboardChannelEnabled = clipboardChannelEnabled
+        self.clipboardEnabled = clipboardChannelEnabled
         self.audioPlaybackEnabled = audioPlaybackEnabled
         self.microphoneRedirectionEnabled = microphoneRedirectionEnabled
         self.cameraRedirectionEnabled = cameraRedirectionEnabled
@@ -142,7 +170,7 @@ public struct ConnectionProfile: Codable, Equatable, Identifiable, Sendable {
     public static let starterProfiles: [ConnectionProfile] = [
         ConnectionProfile(
             name: "主力 Windows (局域网)",
-            host: "192.168.1.100",
+            host: "desktop.example.invalid",
             port: 3389,
             username: "",
             domain: "",
@@ -153,7 +181,7 @@ public struct ConnectionProfile: Codable, Equatable, Identifiable, Sendable {
         ),
         ConnectionProfile(
             name: "主力 Windows (Tailscale)",
-            host: "100.64.0.10",
+            host: "desktop-vpn.example.invalid",
             port: 3389,
             username: "",
             domain: "",
